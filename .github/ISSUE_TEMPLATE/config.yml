@@ -10,3 +10,6 @@ contact_links:
   - name: 📖 Documentation / README
     url: https://github.com/prasadpatil25/MindSpark#readme
     about: Setup, self-hosting, and usage notes are in the README.
+  - name: 🔒 Security vulnerability
+    url: https://github.com/prasadpatil25/MindSpark/security/advisories/new
+    about: Please report security problems privately, not as a public issue. See SECURITY.md.

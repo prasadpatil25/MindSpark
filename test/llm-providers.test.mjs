@@ -98,6 +98,7 @@ describe('built-in providers', () => {
 
   test('every built-in names a known shape and an https URL', () => {
     for (const p of LLM_BUILTIN) {
+      if (p.onDevice) { assert.equal(typeof p.run, 'function', p.id + ' runs locally'); continue; }   // no URL to call
       assert.ok(LLM_SHAPES[p.shape], p.id + ' shape');
       assert.match(p.url, /^https:\/\//, p.id + ' url');
     }
@@ -189,5 +190,65 @@ describe('llmModelFor - remembered model with retirement', () => {
     assert.equal(harness({}).llmModelFor('anthropic'), 'claude-opus-5-5');
     assert.equal(harness({}).llmModelFor('groq'), LLM_BUILTIN.find(p => p.id === 'groq').defaultModel);
     assert.equal(harness({}).llmModelFor('nope'), '');
+  });
+});
+
+// Chrome's built-in model (Gemini Nano through the Prompt API) runs on the
+// device: no key, no URL, nothing sent anywhere. It is offered only where the
+// browser has the API, and its failures say what the device lacks.
+describe('Chrome built-in, on-device provider', () => {
+  const fakeLM = (avail, { answer = 'ok', promptError = null } = {}) => {
+    const calls = { created: 0, destroyed: 0, opts: null };
+    return { calls, LanguageModel: {
+      availability: async o => { calls.opts = o; return avail; },
+      create: async o => { calls.created++; o.monitor && o.monitor({ addEventListener: (t, fn) => fn({ loaded: 0.5 }) });
+        return { prompt: async () => { if (promptError) throw promptError; return answer; }, destroy: () => { calls.destroyed++; } }; },
+    } };
+  };
+  const load = (LanguageModel, language = 'en-US') => loadFns(['runChromeBuiltin', 'chromeLmOptions'], {
+    LanguageModel, navigator: { language }, CHROME_LM_LANGS: extractConst('CHROME_LM_LANGS'),
+  });
+
+  test('listed only when the browser has the Prompt API, and never needs a key', () => {
+    const chrome = LLM_BUILTIN.find(p => p.id === 'chrome');
+    assert.equal(chrome.onDevice, true);
+    assert.equal(chrome.needsKey, false);
+    const without = harness();
+    assert.equal(without.llmProviders().chrome, undefined, 'no LanguageModel global: not offered');
+    globalThis.LanguageModel = {};
+    try { assert.equal(harness().llmProviders().chrome.needsKey, false); }
+    finally { delete globalThis.LanguageModel; }
+  });
+
+  test('a custom provider cannot claim the on-device shape or id', () => {
+    const { validateLlmProviders } = harness();
+    assert.deepEqual(validateLlmProviders([{ id: 'chrome', url: 'https://x.example/v1', shape: 'openai' }]), []);
+    assert.equal(validateLlmProviders([{ id: 'mine', url: 'https://x.example/v1', shape: 'chrome' }])[0].shape, 'openai');
+  });
+
+  test('runs the prompt, reports the download, and always closes the session', async () => {
+    const { LanguageModel, calls } = fakeLM('downloadable', { answer: '  - a\n  - b ' });
+    const status = [];
+    const out = await load(LanguageModel).runChromeBuiltin('p', m => status.push(m));
+    assert.equal(out, '- a\n  - b');
+    assert.ok(status.some(m => /downloading/i.test(m)) && status.some(m => /50%/.test(m)));
+    assert.equal(calls.destroyed, 1);
+  });
+
+  test('asks in the page language when the model supports it, English otherwise', async () => {
+    const de = fakeLM('available'); await load(de.LanguageModel, 'de-DE').runChromeBuiltin('p', () => {});
+    assert.deepEqual(de.calls.opts.expectedOutputs, [{ type: 'text', languages: ['de'] }]);
+    const hi = fakeLM('available'); await load(hi.LanguageModel, 'hi-IN').runChromeBuiltin('p', () => {});
+    assert.deepEqual(hi.calls.opts.expectedOutputs, [{ type: 'text', languages: ['en'] }]);
+  });
+
+  test('an unsupported device, an over-long branch and a missing API each say so', async () => {
+    const un = fakeLM('unavailable');
+    await assert.rejects(load(un.LanguageModel).runChromeBuiltin('p', () => {}), /cannot run on this device/);
+    assert.equal(un.calls.created, 0, 'nothing is created where it cannot run');
+    const big = fakeLM('available', { promptError: Object.assign(new Error('x'), { name: 'QuotaExceededError' }) });
+    await assert.rejects(load(big.LanguageModel).runChromeBuiltin('p', () => {}), /too long/);
+    assert.equal(big.calls.destroyed, 1);
+    await assert.rejects(load(undefined).runChromeBuiltin('p', () => {}), /Chrome 148/);
   });
 });

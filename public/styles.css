@@ -5117,6 +5117,9 @@ body.ui-outline:not(.outline-open) #outlinePane{border-right-width:0}
 #outlinePane .ol-twist{flex:0 0 14px;width:14px;text-align:center;color:var(--ink-soft);font-size:10px;user-select:none;transition:transform .15s ease}
 #outlinePane .ol-leaf{visibility:hidden}
 #outlinePane .ol-node.collapsed > .ol-row .ol-twist{transform:rotate(-90deg)}
+/* Keyboard focus in the outline tree: the row, not the whole <li> with its subtree. */
+#outlinePane .ol-node:focus{outline:none}
+#outlinePane .ol-node:focus-visible > .ol-row{outline:2px solid var(--accent);outline-offset:-2px}
 #outlinePane .ol-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 body.ui-outline.focus-mode .app{grid-template-columns:1fr}
 body.ui-outline.focus-mode #outlinePane{display:none}
@@ -5259,3 +5262,6 @@ input, textarea, select{
 .user-look-radius .minimap{ border-radius:var(--look-radius) !important; }
 .user-look-radius .toast{ border-radius:var(--look-radius) !important; }
 .user-look-radius .search-wrap{ border-radius:var(--look-radius) !important; }
+
+/* Read by screen readers, not shown: the selection announcer (#a11yStatus). */
+.sr-only{ position:absolute !important; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0 0 0 0); clip-path:inset(50%); white-space:nowrap; border:0; }
