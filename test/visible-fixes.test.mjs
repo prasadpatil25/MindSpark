@@ -66,7 +66,8 @@ describe('image attachments keep transparency', () => {
   test('a fully opaque image stays JPEG', () => assert.equal(imageHasAlpha(ctx([255, 255, 255]), 3, 1), false));
   test('the encoder is chosen by it, and the map is re-checked after the async load', () => {
     const body = fn('readImageFile');
-    assert.match(body, /data=encodeImageAttachment\(cv,cx,w,h\)/);
+    assert.match(body, /data=fitImageAttachment\(img\)/);
+    assert.match(fn('fitImageAttachment'), /const data=encodeImageAttachment\(cv,cx,w,h\)/);
     assert.match(body, /if\(map!==target \|\| !map\.nodes\[id\]\)/);
   });
 });
@@ -84,7 +85,7 @@ describe('image attachments stay sharp', () => {
   test('opaque flat colour keeps PNG when it is smaller', () => assert.match(encodeImageAttachment(canvas(10, 20), alphaCtx(255), 1, 1), /^P+$/));
   test('an opaque photo uses JPEG when it is smaller', () => assert.match(encodeImageAttachment(canvas(20, 10), alphaCtx(255), 1, 1), /^J+$/));
   test('transparency always means PNG', () => assert.match(encodeImageAttachment(canvas(20, 10), alphaCtx(0), 1, 1), /^P+$/));
-  test('the resample uses high-quality smoothing', () => assert.match(fn('readImageFile'), /cx\.imageSmoothingQuality='high';\s*cx\.drawImage/));
+  test('the resample uses high-quality smoothing', () => assert.match(fn('fitImageAttachment'), /cx\.imageSmoothingQuality='high';\s*cx\.drawImage/));
 });
 
 describe('PNG export stays inside the canvas limits', () => {

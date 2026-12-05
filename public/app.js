@@ -42,8 +42,19 @@
 // already relative; these were the only absolute ones, and they made such an
 // instance boot in cloud mode with a working backend underneath.
 const appUrl = path => new URL(path, document.baseURI).href;
+function serverTooLargeError(size, limit){
+  const mb=n=>(n/1048576).toFixed(n<10*1048576 ? 1 : 0)+' MB';
+  const e=new Error('This map is '+mb(size)+', more than this server accepts'+(limit ? ' ('+mb(limit)+')' : '')
+    +'. Make some images smaller or remove them, or raise MAX_BODY_MB on the server. Until then your latest changes are only in this tab.');
+  e.tooLarge=true;
+  return e;
+}
 const ServerStore = {
-  async _j(url,opt){ const r=await fetch(appUrl(url),opt); if(!r.ok) throw new Error(r.status); return r.status===204?null:r.json(); },
+  async _j(url,opt){
+    const r=await fetch(appUrl(url),opt);
+    if(!r.ok){ const e=new Error(r.status); e.status=r.status; try{ e.body=await r.json(); }catch(_){} throw e; }
+    return r.status===204?null:r.json();
+  },
   async list(){ try{ return await this._j('api/maps'); }catch(e){ return []; } },
   async get(id){ try{ return await this._j('api/maps/'+id); }catch(e){ return null; } },
   async save(map){
@@ -52,8 +63,16 @@ const ServerStore = {
     // keepalive lets a save started as the page closes finish anyway. Browsers
     // cap such a request at 64 KB, so a bigger map relies on the unload prompt.
     const keepalive = body.length*3 < 60000 || new Blob([body]).size < 60000;
-    try{ await this._j('api/maps/'+map.id,{method:'PUT',headers:{'Content-Type':'application/json'},body,keepalive}); }
-    catch(e){ await this._j('api/maps',{method:'POST',headers:{'Content-Type':'application/json'},body,keepalive}); }
+    try{
+      try{ await this._j('api/maps/'+map.id,{method:'PUT',headers:{'Content-Type':'application/json'},body,keepalive}); }
+      catch(e){ if(e.status===413) throw e; await this._j('api/maps',{method:'POST',headers:{'Content-Type':'application/json'},body,keepalive}); }
+    }catch(e){
+      // The server refuses bodies over its limit (MAX_BODY_MB). That used to drop
+      // the connection, which read as "can't reach the server" forever. Say what
+      // it is, so the save runner stops retrying and the user knows what to do.
+      if(e && e.status===413) throw serverTooLargeError(new Blob([body]).size, e.body && e.body.limitBytes);
+      throw e;
+    }
   },
   async remove(id){ try{ await this._j('api/maps/'+id,{method:'DELETE'}); }catch(e){ console.warn('map delete failed on the server; it is gone locally but may still exist remotely:', e.message); } },
   // Version history (SQLite-backed snapshots)
@@ -994,7 +1013,8 @@ const CloudStore = {
     const json=JSON.stringify(map);
     // Durability net: keep a local copy *before* the network write, so a failed
     // or interrupted GitHub save can never lose the user's edits.
-    try{ localStorage.setItem('mindspark:backup:'+map.id, json); }catch(e){}
+    // lastBackupOk lets a failed sync say truthfully whether this copy exists.
+    try{ localStorage.setItem('mindspark:backup:'+map.id, json); this.lastBackupOk=true; }catch(e){ this.lastBackupOk=false; }
     const entry={id:map.id, title:map.title, color:map.color, updated:map.updated};
     if(map.pinned) entry.pinned=true;
     const i=this.index.findIndex(m=>m.id===map.id);
@@ -4386,6 +4406,30 @@ function scrubRawHtmlBlock(html){
     return bad ? pre + attr + '="#"' : all;
   });
 }
+// The last step before preview / PDF markup becomes DOM. mdToHtml has to run
+// without a DOM (it is tested in Node), so every guard inside it is text-level -
+// and text-level guards keep missing a spelling the browser still accepts (its
+// final on*="..." strip let on*='...' through). This pass uses the browser's own
+// parser, inertly, so it judges each attribute exactly as the page would, then
+// moves the cleaned nodes in. Moving them, not re-serializing to innerHTML,
+// also means nothing is parsed a second time in a different context.
+const PREVIEW_DROP_TAGS = /^(script|style|iframe|frame|frameset|object|embed|link|meta|base|form|noscript|template|animate|animatemotion|animatetransform|set|foreignobject)$/i;
+const PREVIEW_URL_ATTR = /^((xlink:)?href|src|srcset|action|formaction|data|poster|background|ping)$/i;
+function setSafePreviewHtml(el, html){
+  const tpl=document.createElement('template'); tpl.innerHTML=html;   // inert: nothing loads or runs
+  tpl.content.querySelectorAll('*').forEach(e=>{
+    if(PREVIEW_DROP_TAGS.test(e.localName)){ e.remove(); return; }
+    [...e.attributes].forEach(a=>{
+      const name=a.name.toLowerCase();
+      if(name.startsWith('on')){ e.removeAttribute(a.name); return; }
+      if(PREVIEW_URL_ATTR.test(name)){
+        const v=a.value.replace(/[\s\u0000-\u001f]+/g,'').toLowerCase();   // the parser already decoded entities
+        if(/^(javascript|vbscript):/.test(v) || (/^data:/.test(v) && !/^data:image\//.test(v))) e.removeAttribute(a.name);
+      }
+    });
+  });
+  el.replaceChildren(tpl.content);
+}
 // Whether a Markdown link target may become an href: http(s), mailto, tel, or a
 // relative/fragment link. Decoded once and stripped of whitespace/control
 // characters first, the way a browser reads the attribute - so "java\tscript:"
@@ -4460,7 +4504,8 @@ function mdToHtml(md){
     if(isTableAt(i)){ const j=blockEnd(i); out.push(tbl(L.slice(i,j))); i=j; continue; }
     if(HTML_OPEN.test(line)){ const j=blockEnd(i); out.push(scrubRawHtmlBlock(L.slice(i,j).join('\n'))); i=j; continue; }
     let im=line.match(/^\s*!\[([^\]]*)\]\(([^)]+)\)\s*$/);
-    if(im){ out.push('<img alt="'+esc(im[1])+'" src="'+esc(im[2])+'">'); i++; continue; }
+    if(im){ const attr=x=>esc(x).replace(/"/g,'&quot;');   // a quote in src would end the attribute
+      out.push('<img alt="'+attr(im[1])+'" src="'+attr(im[2])+'">'); i++; continue; }
     // A bullet's own content follows it, indented: buildMarkdown writes a table,
     // code, quote, raw HTML, image or rule node there, and a paragraph node too.
     // Each is rendered as a block inside its parent item. The scan used to take
@@ -4580,7 +4625,7 @@ function mdHandleEnter(ed){
 function mdRenderPreviewIfActive(){
   if(!mdPreview) return;
   const pane=document.getElementById('mdPane'); if(!pane) return;
-  const prev=pane.querySelector('.md-prev'); if(prev) prev.innerHTML=mdToHtml(_mdFullText);   // full text: preview isn't affected by folds
+  const prev=pane.querySelector('.md-prev'); if(prev) setSafePreviewHtml(prev, mdToHtml(_mdFullText));   // full text: preview isn't affected by folds
 }
 function mdTogglePreview(){
   mdPreview=!mdPreview;
@@ -4612,7 +4657,7 @@ function mdDownloadPdf(){
   // document's first H1 (via buildMarkdown -> mdToHtml), so adding map.title on top of
   // that would just duplicate or mismatch it. The center node itself is never touched.
   printOnly('mdPrintRoot', 'md-printing', root=>{
-    root.innerHTML=mdToHtml(_mdFullText);   // full text: PDF export isn't affected by folds
+    setSafePreviewHtml(root, mdToHtml(_mdFullText));   // full text: PDF export isn't affected by folds
   });
 }
 // ---- Folding: outline depth per line, independent of the full parser ----
@@ -5930,6 +5975,36 @@ function encodeImageAttachment(cv,cx,w,h){
   const jpg=cv.toDataURL('image/jpeg',0.85);
   return jpg.length<png.length ? jpg : png;
 }
+// The largest attachment kept, as data-URL characters. Attaching used to have
+// no limit at all, while every load dropped any image over 4,000,000 characters
+// (safeImageUrl) - so a large transparent PNG was accepted, shown, saved, and
+// then silently deleted the next time the map opened. Now an attachment is made
+// to fit here: a transparent image that is too big as PNG is tried as WebP
+// (which keeps transparency), and anything still too big is scaled down.
+// Loading still tolerates up to MAX_IMAGE_LOAD_CHARS, so images saved before
+// this limit existed come back instead of vanishing.
+const MAX_IMAGE_CHARS = 4e6;
+const MAX_IMAGE_LOAD_CHARS = 16e6;
+function fitImageAttachment(img){
+  let {w,h}=imageAttachSize(img.width,img.height);
+  for(let tries=0; tries<10; tries++){
+    const cv=document.createElement('canvas'); cv.width=w; cv.height=h;
+    const cx=cv.getContext('2d');
+    // The default 'low' smoothing turns thin lines and small text jagged
+    // when a large screenshot is shrunk a long way in one step.
+    cx.imageSmoothingQuality='high';
+    cx.drawImage(img,0,0,w,h);
+    const data=encodeImageAttachment(cv,cx,w,h);
+    if(data.length<=MAX_IMAGE_CHARS) return data;
+    if(/^data:image\/png/.test(data)){
+      let webp=''; try{ webp=cv.toDataURL('image/webp',0.9); }catch(e){}
+      if(/^data:image\/webp/.test(webp) && webp.length<=MAX_IMAGE_CHARS) return webp;   // a browser without WebP encoding returns PNG
+    }
+    if(w<=1 && h<=1) break;
+    w=Math.max(1,Math.round(w*0.75)); h=Math.max(1,Math.round(h*0.75));
+  }
+  return null;
+}
 function readImageFile(file,id){
   if(!file.type.startsWith('image/')){ toast('Not an image file'); return; }
   const target=map;   // the image belongs to the node on THIS map, even if loading takes a while
@@ -5939,15 +6014,15 @@ function readImageFile(file,id){
     img.onload=()=>{
       // Down-scale to a sane max so the data-URL stays small (esp. for cloud/GitHub storage)
       if(map!==target || !map.nodes[id]){ toast('The map changed before the image finished loading - attach it again'); return; }
-      const {w,h}=imageAttachSize(img.width,img.height);
-      const cv=document.createElement('canvas'); cv.width=w; cv.height=h;
-      const cx=cv.getContext('2d');
-      // The default 'low' smoothing turns thin lines and small text jagged
-      // when a large screenshot is shrunk a long way in one step.
-      cx.imageSmoothingQuality='high';
-      cx.drawImage(img,0,0,w,h);
-      let data;
-      try{ data=encodeImageAttachment(cv,cx,w,h); }catch(e){ data=reader.result; }
+      let data=null;
+      try{ data=fitImageAttachment(img); }
+      catch(e){
+        // Encoding itself failed (out of memory on a huge image, say). The file as
+        // read is the fallback, but only if a load would keep it.
+        console.warn('image re-encode failed, keeping the original file:', e);
+        data = (typeof reader.result==='string' && reader.result.length<=MAX_IMAGE_CHARS) ? reader.result : null;
+      }
+      if(!data){ toast('This image is too large to attach - try a smaller or simpler one'); return; }
       map.nodes[id].image=data;
       // autoLayout(), not just render(): the node grows to fit the image, and
       // its neighbours' positions were computed for the old, smaller size -
@@ -7871,6 +7946,7 @@ function openRowMenu(btn, m){
     // here leaves everything as it was - and must be said, not implied away.
     try{ await Store.remove(m.id); }
     catch(e){ toast('Could not delete the map: '+((e && e.message) || e)); return; }
+    dropPendingSaves(m.id);
     if(map && map.id===m.id){ map=null; render(); }
     refreshList(); toast('Map deleted');
   };
@@ -8372,41 +8448,78 @@ function scheduleSave(){
 // first was about to replace: on GitLab it came back as "changed elsewhere" for the
 // user's own edit, which then stayed unsaved. Now the second request waits, and runs
 // once - with the latest content - when the first has landed.
-const _saveRuns=new WeakMap();   // map object -> {running, again}
+const _saveRuns=new WeakMap();   // map object -> {running, again, fails, retryTimer}
 function _saveRunning(target){ const st=_saveRuns.get(target); return !!(st && st.running); }
 let _savesInFlight=0;            // any save on the wire (read by the unload guard)
-async function _runSave(target, retried){
-  let st=_saveRuns.get(target); if(!st){ st={running:false, again:false}; _saveRuns.set(target, st); }
+// Maps whose latest content has not reached storage because a save FAILED - as
+// opposed to one still waiting or on the wire. A failed save used to be retried
+// once; when that failed too the pill said "Save failed" and nothing else held
+// the edit, so the unload guard saw no unsaved work and closing the tab lost it
+// without a prompt. A map leaves this set only when a save of it succeeds (or it
+// is deleted).
+const _saveFailed=new Set();
+// A network failure is retried for as long as the tab is open, backing off to a
+// minute; going back online retries at once (see the 'online' listener below).
+const SAVE_RETRY_MS=[4000, 8000, 15000, 30000, 60000];
+async function _runSave(target){
+  let st=_saveRuns.get(target); if(!st){ st={running:false, again:false, fails:0, retryTimer:0}; _saveRuns.set(target, st); }
   if(st.running){ st.again=true; return; }
+  if(st.retryTimer){ clearTimeout(st.retryTimer); st.retryTimer=0; }   // this run is the retry
   st.running=true; _savesInFlight++;
   let retry=false;
   try{
     await Store.save(target);
+    st.fails=0; _saveFailed.delete(target);
     if(_pendingSaveMap===target) _pendingSaveMap=null;
     if(!st.again){ $('#savePill').classList.remove('saving'); $('#saveText').textContent='Saved'; }
   }catch(e){
-    // A conflict is not a hiccup: the map was changed elsewhere and a retry
-    // would overwrite that. The store has adopted the server's version, so
-    // the user's NEXT save goes through - and they have been told it will.
+    _saveFailed.add(target);
+    $('#savePill').classList.remove('saving');
     if(e && e.conflict){
-      $('#savePill').classList.remove('saving'); $('#saveText').textContent='Conflict';
+      // A conflict is not a hiccup: the map was changed elsewhere and a retry
+      // would overwrite that. The store has adopted the server's version, so
+      // the user's NEXT save goes through - and they have been told it will.
+      $('#saveText').textContent='Conflict';
       toast(e.message);
-    } else if(!retried){
-      $('#savePill').classList.remove('saving'); $('#saveText').textContent='Retrying…';
-      // Cloud mode copied the map to local storage before the network write, so
-      // the edit isn't lost there. The server has no such copy - say so honestly.
-      toast((MODE==='cloud')
-        ? 'Couldn’t sync to '+forgeName()+' just now - your changes are saved on this device and will retry.'
-        : 'Couldn’t reach the server - retrying in a few seconds. Keep this tab open until it says Saved.');
-      retry=true;
+    } else if(e && e.tooLarge){
+      // Retrying cannot help: the same bytes will be refused again. The edit
+      // stays held (and guarded on unload) until the map is made smaller.
+      $('#saveText').textContent='Too large to save';
+      toast(e.message);
     } else {
-      $('#saveText').textContent='Save failed';
+      $('#saveText').textContent = st.fails ? 'Not saved - retrying' : 'Retrying…';
+      // Said once per run of failures, not on every edit made while offline.
+      // Cloud mode copied the map to local storage before the network write, so
+      // the edit isn't lost there - unless that copy failed too (storage full).
+      // The server has no such copy - say so honestly.
+      if(!st.fails) toast((MODE==='cloud')
+        ? (Store.lastBackupOk===false
+            ? 'Couldn’t sync to '+forgeName()+' just now, and this device has no room left for a backup copy - keep this tab open until it says Saved.'
+            : 'Couldn’t sync to '+forgeName()+' just now - your changes are saved on this device and will retry.')
+        : 'Couldn’t reach the server - retrying in a few seconds. Keep this tab open until it says Saved.');
+      st.fails++;
+      retry=true;
     }
   } finally {
     st.running=false; _savesInFlight--;
   }
   if(st.again){ st.again=false; return _runSave(target); }
-  if(retry) setTimeout(()=>_runSave(target, true), 4000);
+  if(retry){
+    const ms=SAVE_RETRY_MS[Math.min(st.fails-1, SAVE_RETRY_MS.length-1)];
+    st.retryTimer=setTimeout(()=>{ st.retryTimer=0; return _runSave(target); }, ms);
+  }
+}
+// Back online: retry every map waiting out a network back-off right away.
+// (Conflicts and too-large maps have no timer - retrying them cannot help.)
+function retryFailedSavesNow(){
+  _saveFailed.forEach(t=>{ const st=_saveRuns.get(t); if(st && st.retryTimer){ clearTimeout(st.retryTimer); st.retryTimer=0; _runSave(t); } });
+}
+window.addEventListener('online', retryFailedSavesNow);
+// A deleted map must not be written back by a save that was still waiting -
+// a debounced edit or a retry would otherwise recreate it a moment later.
+function dropPendingSaves(id){
+  if(_pendingSaveMap && _pendingSaveMap.id===id){ clearTimeout(saveTimer); saveTimer=null; _pendingSaveMap=null; }
+  _saveFailed.forEach(t=>{ if(t.id!==id) return; const st=_saveRuns.get(t); if(st && st.retryTimer){ clearTimeout(st.retryTimer); st.retryTimer=0; } _saveFailed.delete(t); });
 }
 // Commit any pending debounced edit to ITS OWN map right now - call before
 // switching maps so the write lands on the map that was edited, never on the
@@ -8420,11 +8533,11 @@ function flushPendingSave(){
 }
 // Anything not yet written when the page goes away: a debounced save still
 // waiting (0.6s server / 1.5s cloud), a save on the wire, or a shared map's
-// pending cloud edit. Closing or reloading inside that window used to drop the
-// last edit without a word.
+// pending cloud edit, or a save that failed and has not yet been redone. Closing
+// or reloading inside that window used to drop the last edit without a word.
 function hasUnsavedWork(){
   let cloud=false; try{ cloud=!!_cloudSaveTimer; }catch(e){}
-  return !!(saveTimer || _savesInFlight>0 || cloud);
+  return !!(saveTimer || _savesInFlight>0 || _saveFailed.size>0 || cloud);
 }
 // Start the write at once and let the browser ask whether to leave. The prompt
 // is the browser's own (its text cannot be set); it only appears while there
@@ -8691,7 +8804,7 @@ const NODE_ALIGNS = new Set(['left','center','right']);
 function safeColor(v){ return (typeof v === 'string' && SAFE_COLOR_RE.test(v.trim())) ? v.trim() : null; }
 // A quote is never needed in an image URL (it would be %22) but can end the
 // src="..." attribute the URL is written into.
-function safeImageUrl(v){ return (typeof v === 'string' && v.length <= 4e6 && SAFE_IMAGE_RE.test(v) && !v.includes('"')) ? v : null; }
+function safeImageUrl(v){ return (typeof v === 'string' && v.length <= MAX_IMAGE_LOAD_CHARS && SAFE_IMAGE_RE.test(v) && !v.includes('"')) ? v : null; }
 // The per-node fields that end up in markup or styles. Shared by the whole-map
 // pass below and by live-session ops, which arrive one node at a time.
 function sanitizeNodeFields(n){
@@ -8699,7 +8812,10 @@ function sanitizeNodeFields(n){
   if('marker' in n && !(typeof n.marker === 'string' && n.marker.length <= 16 && !/[<>&"']/.test(n.marker))) delete n.marker;
   if('fontSize' in n && !(typeof n.fontSize === 'number' && isFinite(n.fontSize) && n.fontSize >= 6 && n.fontSize <= 96)) delete n.fontSize;
   if('align' in n && !NODE_ALIGNS.has(n.align)) delete n.align;
-  if('image' in n && !safeImageUrl(n.image)) delete n.image;
+  if('image' in n && !safeImageUrl(n.image)){
+    if(typeof n.image === 'string' && n.image.length > MAX_IMAGE_LOAD_CHARS) console.warn('dropped an image of '+n.image.length+' characters from node '+n.id+' (limit '+MAX_IMAGE_LOAD_CHARS+')');
+    delete n.image;
+  }
   return n;
 }
 // Map-level fields a live-session peer may change. Anything else - id,
@@ -9667,7 +9783,11 @@ function mdInlineToHtml(t, display){
   s = s.replace(/~~([^~]+)~~/g, '<s>$1</s>');
   s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g, (m,alt,src)=>'<img alt="'+alt.replace(/"/g,'&quot;')+'" src="'+src.replace(/"/g,'&quot;')+'" loading="lazy">');   // inline image
   // In the preview a link must name a safe scheme; anything else renders as its label.
-  s = s.replace(/(^|[^!])\[([^\]]+)\]\(([^)]+)\)/g, (m,pre,label,url)=> (display && !safeLinkHref(url)) ? pre+label : pre+'<a href="'+url+'" target="_blank" rel="noopener noreferrer">'+label+'</a>');
+  // The URL goes into a quoted attribute, so it is escaped for one. On the escapeHtml
+  // path a quote was already &quot;, but a line that also holds inline HTML (<u>, <sub>)
+  // goes through sanitizeInlineHTML instead, whose serializer leaves " in text as-is -
+  // and a URL of  x" onanimationstart='...'  then closed href and added a live handler.
+  s = s.replace(/(^|[^!])\[([^\]]+)\]\(([^)]+)\)/g, (m,pre,label,url)=> (display && !safeLinkHref(url)) ? pre+label : pre+'<a href="'+url.replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;')+'" target="_blank" rel="noopener noreferrer">'+label+'</a>');
   s = s.replace(/\uE010(\d+)\uE011/g, (m,idx)=>'<code>'+codeSlots[+idx]+'</code>');
   return s;
 }

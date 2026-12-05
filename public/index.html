@@ -13,9 +13,11 @@
 
      This is what stops an injected script from posting the stored GitHub token
      to an attacker origin: script-src has no external host, and connect-src is
-     an allowlist. Adding an origin here widens that exfiltration channel, so
+     an allowlist. script-src has no 'unsafe-inline' either, so an on*= handler
+     smuggled into rendered markup cannot run - keep every script in a file
+     (boot.js, sw-register.js) rather than inline. Adding an origin here widens that exfiltration channel, so
      read the "External hosts need a CSP entry" note in AGENTS.md first. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://avatars.githubusercontent.com https://icons.duckduckgo.com; connect-src 'self' https://api.github.com https://codeberg.org https://gitea.com https://gitlab.com https://api.crossref.org https://api.anthropic.com https://api.openai.com https://openrouter.ai https://api.groq.com https://api.quotable.io https://zenquotes.io https://favqs.com https://dummyjson.com https://quoteslate.vercel.app https://stoic.tekloon.net https://type.fit https://api.freeapi.app https://words.dev-apis.com https://random-word-api.herokuapp.com https://random-words-api.vercel.app https://api.datamuse.com https://api.urbandictionary.com https://wordoftheday.freeapi.me https://api.wotd.site https://mindspark-oauth.githubpage.workers.dev wss://mindspark-oauth.githubpage.workers.dev; object-src 'none'; base-uri 'self'; form-action 'self'" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://avatars.githubusercontent.com https://icons.duckduckgo.com; connect-src 'self' https://api.github.com https://codeberg.org https://gitea.com https://gitlab.com https://api.crossref.org https://api.anthropic.com https://api.openai.com https://openrouter.ai https://api.groq.com https://api.quotable.io https://zenquotes.io https://favqs.com https://dummyjson.com https://quoteslate.vercel.app https://stoic.tekloon.net https://type.fit https://api.freeapi.app https://words.dev-apis.com https://random-word-api.herokuapp.com https://random-words-api.vercel.app https://api.datamuse.com https://api.urbandictionary.com https://wordoftheday.freeapi.me https://api.wotd.site https://mindspark-oauth.githubpage.workers.dev wss://mindspark-oauth.githubpage.workers.dev; object-src 'none'; base-uri 'self'; form-action 'self'" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5, user-scalable=yes" />
 <meta name="theme-color" content="#e0613a" />
 <meta name="apple-mobile-web-app-title" content="MindSpark" />
@@ -29,27 +31,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600;9..144,900&family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,700&family=Caveat:wght@500;700&family=Nunito:ital,wght@0,400;0,700;1,400;1,700&family=JetBrains+Mono:wght@400;700&family=Fredoka:wght@400;600&family=Oswald:wght@400;600&family=Roboto+Condensed:wght@400;600&family=Space+Mono:wght@400;700&family=Space+Grotesk:wght@400;500;700&family=Quicksand:wght@400;600;700&family=Anek+Latin:wght@400..800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="./styles.css">
-<script>
-  // Apply the interface scale before paint (no flash). Saved choice wins;
-  // otherwise pick a default by viewport size using continuous interpolation
-  // from 80% (≤1265×570) to 100% (≥2545×1305). Same formula as app.js
-  // autoScaleForViewport() so the two never disagree.
-  try{
-    var _s=parseFloat(localStorage.getItem('mindspark:uiScale'));
-    if(!(_s && _s>=0.5 && _s<=2)){
-      var _w=window.innerWidth, _h=window.innerHeight;
-      var _minW=1265, _maxW=2545, _minH=570, _maxH=1305;
-      var _tw=Math.max(0,Math.min(1,(_w-_minW)/(_maxW-_minW)));
-      var _th=Math.max(0,Math.min(1,(_h-_minH)/(_maxH-_minH)));
-      _s = 0.8 + Math.min(_tw,_th) * 0.2;
-    }
-    if(_s && _s!==1){
-      document.documentElement.style.zoom=String(_s);
-      document.documentElement.style.setProperty('--ui-zoom', String(_s));
-    }
-    window.__prePaintScale=_s;
-  }catch(e){}
-</script>
+<script src="./boot.js"></script>
 </head>
 <body>
 <div class="app">
@@ -461,18 +443,6 @@
      references TEMPLATES/TEMPLATE_CATEGORIES, which are `const`. -->
 <script src="./templates.js" defer></script>
 <script src="./app.js" defer></script>
-<script>
-  // Service worker: offline access to the app shell. Deliberately skipped
-  // for shared-map views (#view=) - someone opening a link to read one map
-  // has not asked to install anything scoped to the whole origin. Also
-  // skipped on insecure origins, where registration is unavailable anyway.
-  if (!window.MINDSPARK_HOST && 'serviceWorker' in navigator && window.isSecureContext && !location.hash.startsWith('#view=')) {
-    window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js').catch(e => {
-        console.warn('service worker registration failed; the app still works, just not offline:', e.message);
-      });
-    });
-  }
-</script>
+<script src="./sw-register.js" defer></script>
 </body>
 </html>

@@ -60,7 +60,9 @@ describe('PKCE', () => {
 });
 
 describe('OAuth callback page', () => {
-  const page = read('public', 'oauth-callback.html');
+  // The script lives in its own file (no inline script under the CSP); read both.
+  const html = read('public', 'oauth-callback.html');
+  const page = html + read('public', 'oauth-callback.js');
 
   test('posts the code only to its own origin', () => {
     assert.match(page, /postMessage\([^)]*,\s*location\.origin\s*\)/,
@@ -80,7 +82,7 @@ describe('OAuth callback page', () => {
   test('ships its own strict policy', () => {
     // It is a separate document, so the app's <meta> policy does not cover it,
     // and GitHub Pages sends no headers.
-    const m = page.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)"/);
+    const m = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)"/);
     assert.ok(m, 'oauth-callback.html has no CSP');
     assert.match(m[1], /default-src 'none'/);
     assert.ok(!/https?:\/\//.test(m[1]), 'the callback page needs no external origin');

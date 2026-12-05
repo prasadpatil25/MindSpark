@@ -142,7 +142,8 @@ describe('both print actions go through printOnly', () => {
   test('Download PDF prints the markdown the same way', async () => {
     const env = printEnv();
     const { mdDownloadPdf } = loadFns(['mdDownloadPdf', 'printOnly'], {
-      ...env.deps, mdToHtml: t => `<p>${t}</p>`, _mdFullText: 'hello' });
+      ...env.deps, mdToHtml: t => `<p>${t}</p>`, _mdFullText: 'hello',
+      setSafePreviewHtml: (el, html) => { el.innerHTML = html; } });   // the DOM clean-up itself needs a browser
     mdDownloadPdf();
     await tick();
     assert.equal(env.root('mdPrintRoot').html, '<p>hello</p>');

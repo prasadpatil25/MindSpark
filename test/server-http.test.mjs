@@ -10,9 +10,10 @@ import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import http from 'node:http';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-let proc, base, dir;
+let proc, base, dir, port, stdout = '';
 
 async function waitFor(url, ms = 15000) {
   const t0 = Date.now();
@@ -25,12 +26,14 @@ async function waitFor(url, ms = 15000) {
 
 before(async () => {
   dir = mkdtempSync(join(tmpdir(), 'mindspark-test-'));
-  const port = 30000 + Math.floor(Math.random() * 20000);
+  port = 30000 + Math.floor(Math.random() * 20000);
   base = `http://127.0.0.1:${port}`;
+  const env = { ...process.env, PORT: String(port), DB_PATH: join(dir, 'test.db'), MAX_BODY_MB: '1' };
+  for (const k of ['HOST', 'ACCESS_TOKEN', 'ALLOWED_HOSTS', 'IMPORT_TOKEN']) delete env[k];
   proc = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(ROOT, 'server.js')], {
-    env: { ...process.env, PORT: String(port), DB_PATH: join(dir, 'test.db') },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    env, stdio: ['ignore', 'pipe', 'pipe'],
   });
+  proc.stdout.on('data', c => { stdout += c; });
   await waitFor(base + '/healthz');
 });
 
@@ -183,9 +186,16 @@ describe('self-hosted server - request bodies', () => {
     assert.equal(r.status, 400);
   });
 
-  test('an oversized body is still refused', async () => {
-    const r = await fetch(base + '/api/maps/huge', { method: 'PUT', body: 'x'.repeat(8e6 + 10) }).catch(e => e);
-    assert.ok(r instanceof Error || r.status >= 400, 'an 8 MB+ body must not be accepted');
+  // Over the limit the server used to destroy the socket mid-upload, which the
+  // browser reported as a network error: the app said "can't reach the server"
+  // and the map could never be saved again. It is now an answer the app can read.
+  test('an oversized body is answered 413 with the limit, not cut off', async () => {
+    const big = { id: 'huge', title: 'big', blob: 'x'.repeat(1.5 * 1048576) };
+    const r = await json('PUT', '/api/maps/huge', big);
+    assert.equal(r.status, 413);
+    assert.deepEqual(await r.json(), { error: 'map too large', limitBytes: 1048576 });
+    assert.equal((await fetch(base + '/api/maps/huge')).status, 404, 'nothing was stored');
+    assert.equal((await json('PUT', '/api/maps/small', { title: 'fine' })).status, 200, 'the server carries on');
   });
 });
 
@@ -266,5 +276,118 @@ describe('self-hosted server - version history', () => {
     await put('vh2', t0 + 61_000, 'two');
     await put('vh2', t0 + 125_000, 'three');
     assert.equal(await versions('vh2'), 3);
+  });
+});
+
+// The server has no accounts. It used to listen on every interface and take
+// writes from any web page: a cross-site text/plain POST created a map, and a
+// page that pointed its own domain at 127.0.0.1 (DNS rebinding) could read them.
+const raw = (path, headers = {}, method = 'GET', body) => new Promise((resolve, reject) => {
+  const req = http.request({ host: '127.0.0.1', port, path, method, headers }, res => {
+    let data = ''; res.on('data', c => { data += c; }); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+  });
+  req.on('error', reject);
+  if (body) req.write(body);
+  req.end();
+});
+
+describe('self-hosted server - who may talk to it', () => {
+  test('it listens on this machine only unless HOST says otherwise', () => {
+    assert.match(stdout, /Listening on\s+→ 127\.0\.0\.1:\d+\s+\(this computer only\)/);
+  });
+
+  test('a cross-site write is refused, whichever header gives it away', async () => {
+    const map = JSON.stringify({ id: 'csrf1', title: 'from another site' });
+    for (const headers of [
+      { 'Content-Type': 'text/plain', Origin: 'https://evil.example' },
+      { 'Content-Type': 'text/plain', 'Sec-Fetch-Site': 'cross-site' },
+      { 'Content-Type': 'text/plain', 'Sec-Fetch-Site': 'same-site' },
+      { 'Content-Type': 'application/json', Origin: 'null' },
+    ]) {
+      const r = await fetch(base + '/api/maps', { method: 'POST', headers, body: map });
+      assert.equal(r.status, 403, JSON.stringify(headers));
+    }
+    for (const method of ['PUT', 'DELETE']) {
+      const r = await fetch(base + '/api/maps/csrf1', { method, headers: { Origin: 'https://evil.example' }, body: method === 'PUT' ? map : undefined });
+      assert.equal(r.status, 403, method);
+    }
+    assert.equal((await fetch(base + '/api/maps/csrf1')).status, 404, 'nothing was written');
+  });
+
+  test('the app itself, and clients that are not browsers, can still write', async () => {
+    const body = JSON.stringify({ title: 'ok' });
+    for (const headers of [
+      { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin', Origin: base },
+      { 'Content-Type': 'application/json', Origin: base },          // a browser without Sec-Fetch-*
+      { 'Content-Type': 'application/json' },                        // curl, the GPT importer
+    ]) {
+      const r = await fetch(base + '/api/maps/own', { method: 'PUT', headers, body });
+      assert.equal(r.status, 200, JSON.stringify(headers));
+    }
+  });
+
+  test('a request naming a foreign host is refused (DNS rebinding)', async () => {
+    const r = await raw('/api/maps', { Host: `evil.example:${port}` });
+    assert.equal(r.status, 403);
+    const page = await raw('/', { Host: `evil.example:${port}`, Accept: 'text/html' });
+    assert.equal(page.status, 403);
+    assert.match(page.body, /ALLOWED_HOSTS=evil\.example/, 'the page says how to allow a real domain');
+    for (const host of [`localhost:${port}`, `127.0.0.1:${port}`, `192.168.1.20:${port}`, `[::1]:${port}`]) {
+      assert.equal((await raw('/api/maps', { Host: host })).status, 200, host);
+    }
+  });
+});
+
+describe('ACCESS_TOKEN', () => {
+  let p3, base3, dir3, port3;
+  const raw3 = (path, headers = {}) => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port: port3, path, headers }, res => { res.resume(); res.on('end', () => resolve(res)); }).on('error', reject);
+  });
+  before(async () => {
+    dir3 = mkdtempSync(join(tmpdir(), 'mindspark-token-'));
+    port3 = 30000 + Math.floor(Math.random() * 20000);
+    base3 = `http://127.0.0.1:${port3}`;
+    p3 = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(ROOT, 'server.js')], {
+      env: { ...process.env, PORT: String(port3), DB_PATH: join(dir3, 'test.db'), ACCESS_TOKEN: 's3cret', ALLOWED_HOSTS: 'maps.example.com' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await waitFor(base3 + '/healthz');
+  });
+  after(async () => {
+    if (p3) { p3.kill(); await new Promise(r => p3.once('exit', r)); }
+    try { rmSync(dir3, { recursive: true, force: true }); } catch { /* best effort */ }
+  });
+
+  test('pages and the API need it; the health probe and public assets do not', async () => {
+    const page = await fetch(base3 + '/', { headers: { Accept: 'text/html' } });
+    assert.equal(page.status, 401);
+    assert.match(await page.text(), /\?token=/);
+    assert.equal((await fetch(base3 + '/api/maps')).status, 401);
+    assert.equal((await fetch(base3 + '/healthz')).status, 200);
+    for (const p of ['/app.js', '/styles.css', '/manifest.webmanifest']) assert.equal((await fetch(base3 + p)).status, 200, p);
+  });
+
+  test('opening /?token= once sets a cookie and cleans the address', async () => {
+    assert.equal((await fetch(base3 + '/?token=wrong', { redirect: 'manual' })).status, 401);
+    const r = await fetch(base3 + '/?token=s3cret', { redirect: 'manual' });
+    assert.equal(r.status, 302);
+    assert.equal(r.headers.get('location'), './');
+    const cookie = r.headers.get('set-cookie');
+    assert.match(cookie, /^mindspark_token=s3cret;/);
+    assert.match(cookie, /HttpOnly/); assert.match(cookie, /SameSite=Lax/);
+    const jar = cookie.split(';')[0];
+    assert.equal((await fetch(base3 + '/api/maps', { headers: { Cookie: jar } })).status, 200);
+    assert.equal((await fetch(base3 + '/', { headers: { Cookie: jar } })).status, 200);
+    assert.equal((await fetch(base3 + '/api/maps', { headers: { Cookie: 'mindspark_token=nope' } })).status, 401);
+  });
+
+  test('scripts can send it as a bearer token', async () => {
+    assert.equal((await fetch(base3 + '/api/maps', { headers: { Authorization: 'Bearer s3cret' } })).status, 200);
+    assert.equal((await fetch(base3 + '/api/maps', { headers: { Authorization: 'Bearer nope' } })).status, 401);
+  });
+
+  test('ALLOWED_HOSTS admits a reverse proxy domain', async () => {
+    assert.equal((await raw3('/healthz', { Host: 'maps.example.com' })).statusCode, 200);
+    assert.equal((await raw3('/healthz', { Host: 'other.example.com' })).statusCode, 403);
   });
 });

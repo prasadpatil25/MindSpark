@@ -38,7 +38,7 @@ describe('sailboat scenery layers do not resize with the stage', () => {
   });
 
   test('every UI-zoom writer keeps --ui-zoom in step with zoom', () => {
-    for (const f of ['../public/app.js', '../public/index.html']) {
+    for (const f of ['../public/app.js', '../public/boot.js']) {   // boot.js: the pre-paint scale, once inline in index.html
       const src = readFileSync(new URL(f, import.meta.url), 'utf8');
       const zooms = (src.match(/documentElement\.style\.zoom\s*=/g) || []).length;
       const vars = (src.match(/setProperty\('--ui-zoom'/g) || []).length;

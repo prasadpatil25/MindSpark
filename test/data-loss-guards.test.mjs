@@ -19,7 +19,7 @@ const fn = name => extractFunction(name);
 let n = 0;
 const { normalizeLoadedMap } = loadFns(['normalizeLoadedMap', 'sanitizeMapData', 'sanitizeNodeFields', 'repairTree', 'safeColor', 'safeImageUrl'], {
   uid: () => 'u' + (++n), SAFE_COLOR_RE: extractConst('SAFE_COLOR_RE'), SAFE_ID_RE: extractConst('SAFE_ID_RE'),
-  SAFE_IMAGE_RE: extractConst('SAFE_IMAGE_RE'), NODE_ALIGNS: extractConst('NODE_ALIGNS'), UNSAFE_NODE_IDS: extractConst('UNSAFE_NODE_IDS'),
+  SAFE_IMAGE_RE: extractConst('SAFE_IMAGE_RE'), MAX_IMAGE_LOAD_CHARS: extractConst('MAX_IMAGE_LOAD_CHARS'), NODE_ALIGNS: extractConst('NODE_ALIGNS'), UNSAFE_NODE_IDS: extractConst('UNSAFE_NODE_IDS'),
 });
 
 describe('version history', () => {
