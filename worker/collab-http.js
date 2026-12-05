@@ -165,3 +165,78 @@ export async function socketAllowed(storage, identity, need){
 // every joining guest adopt it) is dropped, whatever its access.
 const RELAYED = new Set(['op', 'cur', 'ping']);
 export function isRelayedPeerMessage(m){ return !!m && typeof m === 'object' && RELAYED.has(m.t); }
+
+// ---- large live-session messages, sent in parts ----------------------------
+// The room keeps the latest snapshot for late joiners in one storage value, and
+// a SQLite-backed Durable Object refuses a value over 8 MB. A map with a few
+// attached images passed that, so its snapshot was never stored and a joiner
+// opened an old or empty map. The client splits any message over about 1M
+// characters into parts (public/app.js, COLLAB_PART_CHARS); the room stores a
+// snapshot's parts under their own keys and replays them to a joiner, and
+// relays an op's parts like the op itself.
+export const MAX_SNAPSHOT_PARTS = 64;
+const PART_ID_RE = /^[\w-]{1,40}$/;
+export function isValidPart(m){
+  return !!m && typeof m === 'object' && m.t === 'part' && (m.k === 'op' || m.k === 'snapshot')
+    && typeof m.id === 'string' && PART_ID_RE.test(m.id)
+    && Number.isInteger(m.n) && m.n >= 1 && m.n <= MAX_SNAPSHOT_PARTS
+    && Number.isInteger(m.i) && m.i >= 0 && m.i < m.n
+    && typeof m.d === 'string';
+}
+const partKey = (id, i) => 'snapPart:' + id + ':' + i;
+const uploadKey = sender => 'snapUp:' + sender;
+async function deleteParts(storage, id, n){
+  if (typeof id !== 'string' || !Number.isInteger(n)) return;
+  for (let i = 0; i < Math.min(n, MAX_SNAPSHOT_PARTS); i++) await storage.delete(partKey(id, i));
+}
+// The one place the stored snapshot changes: the old one's parts go with it.
+async function commitSnapshot(storage, value){
+  const old = await storage.get('snapshot');
+  await storage.put('snapshot', value);
+  if (old && old.__parts && !(value.__parts && value.id === old.id)) await deleteParts(storage, old.id, old.__parts);
+}
+// A whole snapshot in one message. A value shaped like the parts record would
+// point joiners at parts the sender never uploaded, so it is refused.
+export async function storeSnapshot(storage, value){
+  if (!value || typeof value !== 'object' || Array.isArray(value) || '__parts' in value) return false;
+  await commitSnapshot(storage, value);
+  return true;
+}
+// One part of a snapshot. Each sender has at most one upload in progress: a new
+// one from the same sender replaces it, so two peers saving at once never
+// cancel each other. Returns true when this part completed the snapshot.
+export async function storeSnapshotPart(storage, sender, m){
+  if (!isValidPart(m) || m.k !== 'snapshot') return false;
+  const id = String(sender) + '.' + m.id;
+  let up = await storage.get(uploadKey(sender));
+  if (!up || up.id !== id || up.n !== m.n){
+    if (up) await deleteParts(storage, up.id, up.n);
+    up = { id, n: m.n, have: [] };
+  }
+  if (!up.have.includes(m.i)){ await storage.put(partKey(id, m.i), m.d); up.have.push(m.i); }
+  if (up.have.length < up.n){ await storage.put(uploadKey(sender), up); return false; }
+  await storage.delete(uploadKey(sender));
+  await commitSnapshot(storage, { __parts: up.n, id });
+  return true;
+}
+// A sender that leaves mid-upload leaves nothing behind.
+export async function dropSnapshotUpload(storage, sender){
+  const up = await storage.get(uploadKey(sender));
+  if (!up) return;
+  await deleteParts(storage, up.id, up.n);
+  await storage.delete(uploadKey(sender));
+}
+// What a joiner is sent: the snapshot itself, or how many parts follow. Parts
+// are read one at a time (readSnapshotPart) so a large map is never all in the
+// object's memory at once.
+export async function readSnapshot(storage){
+  const s = await storage.get('snapshot');
+  if (!s) return { snapshot: null, n: 0, id: null };
+  if (!s.__parts) return { snapshot: s, n: 0, id: null };
+  if (!Number.isInteger(s.__parts) || s.__parts < 1 || s.__parts > MAX_SNAPSHOT_PARTS) return { snapshot: null, n: 0, id: null };
+  return { snapshot: null, n: s.__parts, id: s.id };
+}
+export async function readSnapshotPart(storage, id, i, n){
+  const d = await storage.get(partKey(id, i));
+  return typeof d === 'string' ? { t: 'part', k: 'snapshot', id: 'room', i, n, d } : null;
+}

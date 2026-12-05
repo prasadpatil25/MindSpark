@@ -99,3 +99,26 @@ export function extractConst(name) {
   }
   throw new Error(`load-app-fns: could not evaluate const ${name}`);
 }
+
+/**
+ * Like extractConst, but for a value that needs `deps` to evaluate or to run:
+ * an object whose methods call app globals (ServerStore), or a module IIFE
+ * (Collab). The end of the declaration is found by compiling, not running,
+ * each candidate - so an error thrown while evaluating is reported, not
+ * mistaken for an incomplete expression.
+ */
+export function loadConst(name, deps = {}) {
+  const src = source();
+  const re = new RegExp(`^const\\s+${name}\\s*=\\s*`, 'm');
+  const m = re.exec(src);
+  if (!m) throw new Error(`load-app-fns: const ${name} not found (searched ${CLIENT_FILES.join(', ')})`);
+  const valueStart = m.index + m[0].length;
+  const depNames = Object.keys(deps);
+  for (let i = src.indexOf(';', valueStart); i !== -1; i = src.indexOf(';', i + 1)) {
+    let factory;
+    try { factory = new Function(...depNames, `return (${src.slice(valueStart, i)});`); }
+    catch { continue; }   // not a complete expression yet
+    return factory(...depNames.map(k => deps[k]));
+  }
+  throw new Error(`load-app-fns: could not find the end of const ${name}`);
+}

@@ -46,8 +46,13 @@ describe('room relay allowlist', () => {
   });
   test('the Durable Object consults the allowlist before relaying', () => {
     const src = readFileSync(new URL('../worker/collab-do.js', import.meta.url), 'utf8');
-    const i = src.indexOf('isRelayedPeerMessage(m)'), j = src.indexOf('this._broadcast(ws, m)');
+    const i = src.indexOf('isRelayedPeerMessage(m)'), j = src.lastIndexOf('this._broadcast(ws, m)');
     assert.ok(i > 0 && j > i, 'the relay must be gated by isRelayedPeerMessage');
+    // An op too large for one message is relayed in parts, on its own gate:
+    // a well-formed part (an op's or a snapshot's, never a 'welcome') from a writer.
+    const p = src.indexOf("if (m.t === 'part'){"), g = src.indexOf('if (!isValidPart(m) || !(await mayWrite())) return;', p);
+    const b = src.indexOf('this._broadcast(ws, m)', p);
+    assert.ok(p > 0 && g > p && b > g && b < i, 'parts are relayed only after isValidPart and the write check');
   });
 });
 
@@ -96,7 +101,7 @@ describe('applyCollabOps - ordinary edits still sync', () => {
 
   test('the client diff() only emits meta keys the allowlist accepts', () => {
     const src = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
-    const diff = src.slice(src.indexOf('  function diff(prev, cur){'), src.indexOf('return ops;', src.indexOf('  function diff(prev, cur){')));
+    const diff = src.slice(src.indexOf('function collabDiff(prev, cur){'), src.indexOf('return ops;', src.indexOf('function collabDiff(prev, cur){')));
     const allowed = extractConst('COLLAB_META_KEYS');
     const emitted = [...diff.matchAll(/k:'(\w+)'/g)].map(x => x[1]);
     assert.ok(emitted.length >= 7);

@@ -70,11 +70,18 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_versions_id ON map_versions (id, ts DESC);
 `);
+// Each map carries a revision, bumped on every write. A client sends the one it
+// last saw (If-Match) and a save from a tab that missed a change elsewhere gets
+// 409 instead of overwriting it - two tabs, or two people on one server, used to
+// overwrite each other without a word. Added to databases made before it.
+if (!db.prepare('PRAGMA table_info(maps)').all().some(c => c.name === 'rev'))
+  db.exec('ALTER TABLE maps ADD COLUMN rev INTEGER NOT NULL DEFAULT 1');
 const Q = {
   list:   db.prepare('SELECT id, title, color, updated FROM maps ORDER BY updated DESC'),
-  get:    db.prepare('SELECT data FROM maps WHERE id = ?'),
-  insert: db.prepare('INSERT INTO maps (id,title,color,data,updated) VALUES (?,?,?,?,?)'),
-  update: db.prepare('UPDATE maps SET title=?, color=?, data=?, updated=? WHERE id=?'),
+  get:    db.prepare('SELECT data, rev FROM maps WHERE id = ?'),
+  rev:    db.prepare('SELECT rev FROM maps WHERE id = ?'),
+  insert: db.prepare('INSERT INTO maps (id,title,color,data,updated,rev) VALUES (?,?,?,?,?,1)'),
+  update: db.prepare('UPDATE maps SET title=?, color=?, data=?, updated=?, rev=rev+1 WHERE id=?'),
   del:    db.prepare('DELETE FROM maps WHERE id = ?'),
   // version history
   vLatest: db.prepare('SELECT ts, data FROM map_versions WHERE id = ? ORDER BY ts DESC LIMIT 1'),
@@ -90,6 +97,7 @@ const upsert = (m) => {
   const updated = m.updated || Date.now();
   const r = Q.update.run(m.title || 'Untitled map', m.color || null, data, updated, m.id);
   if (r.changes === 0) Q.insert.run(m.id, m.title || 'Untitled map', m.color || null, data, updated);
+  const rev = Q.rev.get(m.id).rev;
   // Snapshot a version only when the content actually changed (skips no-op autosaves),
   // then prune to the most recent 50 per map. Saves within a minute of the newest
   // version refine that version instead of adding one: autosave runs after every
@@ -104,6 +112,27 @@ const upsert = (m) => {
       Q.vDelOld.run(m.id, m.id);
     }
   }
+  return rev;
+};
+// The revision named by If-Match ("12", or 12), or null when the request names
+// none - an older client, /api/import, a script - which saves as it always did.
+const ifMatchRev = (req) => {
+  const h = req.headers['if-match'];
+  const mm = typeof h === 'string' && h.trim().match(/^(?:W\/)?"?(\d+)"?$/);
+  return mm ? Number(mm[1]) : null;
+};
+// The current revision if this write would overwrite a newer one, else null.
+// A map that no longer exists is not a conflict: the save puts it back, as before.
+// node:sqlite is synchronous, so nothing can write between this check and upsert().
+const staleWrite = (req, id) => {
+  const want = ifMatchRev(req);
+  if (want === null) return null;
+  const row = Q.rev.get(id);
+  return row && row.rev !== want ? row.rev : null;
+};
+const revConflict = (res, rev) => {
+  res.setHeader('ETag', '"' + rev + '"');
+  return send(res, 409, { error: 'conflict', rev });
 };
 const VERSION_WINDOW_MS = 60 * 1000;
 
@@ -447,7 +476,10 @@ const server = http.createServer(async (req, res) => {
       const m = await readBody(req);
       if (!isMapBody(m)) return send(res, 400, { error: 'body must be a JSON object' });
       if (!m.id) return send(res, 400, { error: 'missing map id' });
-      upsert(m); return send(res, 201, { ok: true, id: m.id });
+      const cur = staleWrite(req, String(m.id));
+      if (cur !== null) return revConflict(res, cur);
+      const rev = upsert(m); res.setHeader('ETag', '"' + rev + '"');
+      return send(res, 201, { ok: true, id: m.id, rev });
     }
 
     if (p === '/api/import' && req.method === 'POST') {
@@ -468,13 +500,18 @@ const server = http.createServer(async (req, res) => {
       const id = idMatch[1];
       if (req.method === 'GET') {
         const row = Q.get.get(id);
-        return row ? send(res, 200, row.data, 'application/json') : send(res, 404, { error: 'not found' });
+        if (!row) return send(res, 404, { error: 'not found' });
+        res.setHeader('ETag', '"' + row.rev + '"');
+        return send(res, 200, row.data, 'application/json');
       }
       if (req.method === 'PUT') {
         const m = await readBody(req);
         if (!isMapBody(m)) return send(res, 400, { error: 'body must be a JSON object' });
-        m.id = id; upsert(m);
-        return send(res, 200, { ok: true, id });
+        const cur = staleWrite(req, id);
+        if (cur !== null) return revConflict(res, cur);
+        m.id = id; const rev = upsert(m);
+        res.setHeader('ETag', '"' + rev + '"');
+        return send(res, 200, { ok: true, id, rev });
       }
       if (req.method === 'DELETE') { Q.del.run(id); Q.vDelAll.run(id); res.writeHead(204); return res.end(); }
     }

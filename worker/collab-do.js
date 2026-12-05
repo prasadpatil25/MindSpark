@@ -4,7 +4,8 @@
 // late joiner can sync immediately. It never parses the map model itself.
 // Uses the WebSocket Hibernation API so idle rooms cost nothing.
 import { DurableObject } from 'cloudflare:workers';
-import { handleCollabHttp, socketIdentity, socketAllowed, isRelayedPeerMessage } from './collab-http.js';
+import { handleCollabHttp, socketIdentity, socketAllowed, isRelayedPeerMessage,
+         isValidPart, storeSnapshot, storeSnapshotPart, dropSnapshotUpload, readSnapshot, readSnapshotPart } from './collab-http.js';
 
 const COLORS = ['#e0613a','#3a6ea5','#2e9e6b','#9a5bb8','#d0902e','#c14d7a','#1f8a8a','#b8513a'];
 
@@ -26,8 +27,15 @@ export class CollabRoom extends DurableObject {
     const id = crypto.randomUUID().slice(0,8);
     server.serializeAttachment({ id, color, name:'', identity });
 
-    const snapshot = await this.ctx.storage.get('snapshot');
-    server.send(JSON.stringify({ t:'welcome', id, color, snapshot: snapshot||null, peers: this._peers(server) }));
+    // A large snapshot is stored in parts (see collab-http.js); the welcome says
+    // how many follow, and they are read and sent one at a time.
+    const snap = await readSnapshot(this.ctx.storage);
+    server.send(JSON.stringify({ t:'welcome', id, color, snapshot: snap.snapshot, snapshotParts: snap.n, peers: this._peers(server) }));
+    for (let i = 0; i < snap.n; i++){
+      const part = await readSnapshotPart(this.ctx.storage, snap.id, i, snap.n);
+      if (!part) break;                                     // the joiner gives up waiting and carries on without it
+      server.send(JSON.stringify(part));
+    }
     this._broadcast(server, { t:'join', id, color });
     return new Response(null, { status:101, webSocket: client });
   }
@@ -51,7 +59,13 @@ export class CollabRoom extends DurableObject {
     // `write` is decided per message against the ACL as it is now, so a revoke
     // takes effect on the next edit. Cursors, names and pings are not writes.
     const mayWrite = () => socketAllowed(this.ctx.storage, me.identity || null, 'write');
-    if (m.t === 'snapshot'){ if (await mayWrite()) await this.ctx.storage.put('snapshot', m.map); return; }   // store opaque
+    if (m.t === 'snapshot'){ if (await mayWrite()) await this._store(() => storeSnapshot(this.ctx.storage, m.map)); return; }   // store opaque
+    if (m.t === 'part'){
+      if (!isValidPart(m) || !(await mayWrite())) return;    // parts carry ops and snapshots: both are writes
+      if (m.k === 'snapshot'){ await this._store(() => storeSnapshotPart(this.ctx.storage, me.id, m)); return; }
+      m.from = me.id; this._broadcast(ws, m);                // an op too large for one message
+      return;
+    }
     if (m.t === 'name'){
       const name = String(m.name||'').slice(0,40);
       ws.serializeAttachment({ ...me, name });
@@ -63,8 +77,11 @@ export class CollabRoom extends DurableObject {
     m.from = me.id;                                          // tag ops/cursor with sender, relay to others
     this._broadcast(ws, m);
   }
-  async webSocketClose(ws){ this._leave(ws); }
-  async webSocketError(ws){ this._leave(ws); }
+  async webSocketClose(ws){ await this._leave(ws); }
+  async webSocketError(ws){ await this._leave(ws); }
+  // A storage write that fails (a value over the limit from an older client)
+  // must not take the message handler down with it.
+  async _store(fn){ try{ await fn(); }catch(e){ console.warn('collab: snapshot not stored:', e && e.message); } }
 
   _att(ws){ try{ return ws.deserializeAttachment(); }catch{ return null; } }
   _peers(except){
@@ -75,5 +92,8 @@ export class CollabRoom extends DurableObject {
     const s = JSON.stringify(data);
     for(const w of this.ctx.getWebSockets()){ if(w===sender) continue; try{ w.send(s); }catch{} }
   }
-  _leave(ws){ const me=this._att(ws)||{}; try{ ws.close(); }catch{} this._broadcast(ws, { t:'leave', id: me.id }); }
+  async _leave(ws){
+    const me=this._att(ws)||{}; try{ ws.close(); }catch{} this._broadcast(ws, { t:'leave', id: me.id });
+    if (me.id) await this._store(() => dropSnapshotUpload(this.ctx.storage, me.id));   // a half-sent snapshot is not kept
+  }
 }
