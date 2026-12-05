@@ -7432,11 +7432,18 @@ function zoom(f){ const {w,h}=_stageSize();const px=w/2,py=h/2;const old=view.k;
   userZoom=k;
   animateViewTo({x:tx,y:ty,k}, 160, saveMapView);
 }
-function setZoom(percent){
+// `immediate` is for the overview's zoom slider, whose value IS the camera zoom:
+// animating each input event makes the thumb lag, and applyView() writes the
+// in-flight zoom back into the slider every frame, so the two fight each other.
+// The +/- buttons and the % readout keep the short ease. A tween still running
+// (a +/- click, fit-to-view, the fit on load) is cancelled first, or its next
+// frame would overwrite the zoom the slider just set.
+function setZoom(percent, immediate){
   const {w,h}=_stageSize();const px=w/2,py=h/2;const old=view.k;
   const k=Math.min(3,Math.max(.1, percent/100));
   const tx=px-(px-view.x)*(k/old), ty=py-(py-view.y)*(k/old);
   userZoom=k;
+  if(immediate){ cancelAnimationFrame(_viewAnimRAF); view.x=tx; view.y=ty; view.k=k; applyView(); saveMapView(); return; }
   animateViewTo({x:tx,y:ty,k}, 160, saveMapView);
 }
 function computeFitView(){   // pure calculation - does not touch `view` or the DOM
@@ -13466,9 +13473,9 @@ $('#minimap')?.addEventListener('click', e=>e.stopPropagation());
     if(e.key==='Escape'){ e.preventDefault(); applyView(); zv.blur(); }
   });
 })();
-// Zoom slider - drag maps straight to setZoom() (no animation so the slider
-// stays glued to the finger), same 10–300% bounds as the % readout.
-$('#zoomSlider')?.addEventListener('input', e=>{ setZoom(parseInt(e.target.value,10)); });
+// Zoom slider - drag maps straight to setZoom(..., true) (no animation so the
+// slider stays glued to the finger), same 10-300% bounds as the % readout.
+$('#zoomSlider')?.addEventListener('input', e=>{ setZoom(parseInt(e.target.value,10), true); });
 // Overview card (minimap + zoom) collapse state, persisted per browser. One
 // function so the chevron, the boot restore and the Preferences card agree.
 function setOverviewCollapsed(collapsed){
@@ -15059,7 +15066,7 @@ async function applyGrootFace(){
 // prefers-reduced-motion hides the layers in CSS, and the canvas loops skip
 // their work to match.
 // LOOK_FX maps a look to the layer classes it mounts, top-most first.
-const LOOK_FX = { sailboat:['wave-layer','wave-layer-mid','wave-layer-far','swell-layer'], matrix:['matrix-rain'], mountain:['mountain-layer'] };
+const LOOK_FX = { sailboat:['wave-layer','wave-layer-mid','wave-layer-far','swell-layer'], matrix:['matrix-rain'], mountain:['mountain-layer'], studio:['studio-layer'] };
 let _fxEl=null, _fxEls=[], _fxLayers=null;
 // ---- Shared canvas plumbing (every animated look) ----
 // DPR sizing, the pause window that absorbs the 220ms side transition,
@@ -15080,6 +15087,7 @@ const CANVAS_FX = {
   'matrix-rain': { canvasClass:'matrix-rain-canvas', colorVar:'--accent', draw:_drawMatrixRain,
                    onAlloc:_allocMatrixCols, onStop:function(){ _matrixCols=null; } },
   'mountain-layer': { canvasClass:'mountain-layer-canvas', colorVar:'--line', draw:_drawGondolas },
+  'studio-layer': { canvasClass:'studio-layer-canvas', colorVar:'--ink', draw:_drawStudio },
 };
 // Colour comes from a theme variable (--accent, --line), so it is re-read on
 // start, after a debounced resize and whenever the theme changes - the theme
@@ -15256,6 +15264,65 @@ function _drawGondolas(ctx, w, h, dt){
   ctx.globalAlpha=1;
 }
 _drawGondolas.t=0;
+// ---- Studio drafting cross-hatch (canvas) ----
+// The "in the Studio" look paints a 45/-45 cross-hatch on the stage (CSS at
+// `:root[data-look="studio"] .stage`), but it was static. The same shared
+// plumbing that runs the gondolas here gives it a slow, per-line sway: each
+// line drifts around its own base position, so the lattice weaves instead of
+// sliding as one sheet. The ink pulse runs on the same clock, at ~40s a
+// breath - slow enough to read as breathing paper, not a clock. The lines sit
+// below the 12% ink alpha of the static look, so the animation stays a faint
+// whisper under the map, never competing with node text. No per-frame layout
+// read, no per-frame getComputedStyle.
+// Deterministic 0..1 from an integer. The sway parameters must be stable
+// across frames or the hatch would jitter, and hashing the grid index gives
+// that without a per-line table or an allocation.
+function _studioHash(n){
+  n=Math.imul(n ^ 0x9e3779b9, 0x85ebca6b);
+  n^=n>>>13;
+  n=Math.imul(n, 0xc2b2ae35);
+  n^=n>>>16;
+  return (n>>>0)/4294967296;
+}
+// One line's x at the top edge. Phase, amplitude and period all come from the
+// line's grid index plus a slope salt, so the two families move independently
+// and no two lines share a rhythm. Amplitude stays under half the tile, so
+// neighbours bunch and spread but never swap order.
+function _studioLineX(t, d, tile, salt){
+  const k=Math.round(d/tile)*6 + salt;
+  const phase=_studioHash(k)*Math.PI*2;
+  const amp=6 + _studioHash(k+1)*8;
+  const speed=0.0001 + _studioHash(k+2)*0.00006;
+  return d + Math.sin(t*speed + phase)*amp;
+}
+function _drawStudio(ctx, w, h, dt){
+  if(!w || !h) return;
+  ctx.clearRect(0,0,w,h);
+  _drawStudio.t += dt;
+  const t=_drawStudio.t;
+  const ink=_fxColor||getComputedStyle(document.documentElement).getPropertyValue('--ink').trim()||'#6b6660';
+  ctx.strokeStyle=ink; ctx.lineWidth=1;
+  // Ink pulse: a faint breath every ~40s, peaking below the static 12%.
+  ctx.globalAlpha=0.08 + 0.02*Math.sin(t*0.00016);
+  // The CSS tile is 31px with a 1px line; matching the spacing keeps the
+  // animated canvas visually identical to the static look, only moving.
+  const tile=31;
+  // One extra tile each side covers the edge as lines sway outwards.
+  ctx.beginPath();
+  for(let d=-h-tile; d<w+h+tile; d+=tile){
+    const x=_studioLineX(t, d, tile, 0);
+    ctx.moveTo(x,0); ctx.lineTo(x+h, h);
+  }
+  ctx.stroke();
+  ctx.beginPath();
+  for(let d=-h-tile; d<w+h+tile; d+=tile){
+    const x=_studioLineX(t, d, tile, 3);
+    ctx.moveTo(x,0); ctx.lineTo(x-h, h);
+  }
+  ctx.stroke();
+  ctx.globalAlpha=1;
+}
+_drawStudio.t=0;
 // ---- Matrix digital rain (canvas) ----
 // The loop, sizing, pause window, reduced motion and accent colour all come
 // from the shared plumbing above; this is only what the rain draws and how

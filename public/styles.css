@@ -2136,7 +2136,16 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
   /* The cable and the cabins are painted by JS into this bitmap
      (CANVAS_FX in app.js); the rule only stretches it to fill the host. */
   .mountain-layer-canvas{ display:block; width:100%; height:100%; }
+  /* Studio: the canvas paints a swaying version of the cross-hatch on the
+     .stage rule above, so it covers that static one with plain paper. Under
+     reduced motion the layer is hidden and the static hatch shows again. */
+  .studio-layer{
+    position:absolute; inset:0; pointer-events:none; z-index:0; display:none;
+    background-color:var(--paper);
+  }
+  .studio-layer-canvas{ display:block; width:100%; height:100%; }
   :root[data-look="mountain"] .mountain-layer{ display:block; }
+  :root[data-look="studio"] .studio-layer{display:block;}
   :root[data-look="mountain"] .nodebar{
     border-radius:12px 12px 0 0;
     border:2px solid var(--ink-soft); box-shadow:var(--shadow-lg);
@@ -2798,7 +2807,7 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
       border-radius:0; padding:2px 6px;
       color:var(--ink); background:transparent;
       border-bottom:2px solid transparent;
-      transition:all 0.15s ease;
+      transition:border-bottom-color .15s ease,background-color .15s ease,color .15s ease;
     }
     :root[data-look="mathematician"] .breadcrumb .bc-crumb.current{
       color:var(--accent-text); font-weight:700;
@@ -5233,6 +5242,7 @@ input, textarea, select{
   .wave-layer,.wave-layer-mid,.wave-layer-far{ display:none !important; }
   .swell-layer{ display:none !important; }
   .mountain-layer{ display:none !important; }
+  .studio-layer{ display:none !important; }
 }
 .bp-panel:focus{ outline:none; }
 .bp-task-wrap{ margin:10px 0 6px; padding:0 14px; }
