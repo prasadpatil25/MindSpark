@@ -166,10 +166,20 @@ All optional, set as environment variables:
 | `PORT`    | `3000`                   | HTTP port                  |
 | `DB_PATH` | `./data/mindspark.db`    | SQLite database file path  |
 | `MS_PUBLIC` | `./public`               | Static frontend directory (legacy `PUBLIC` also honoured unless it's the Windows OS default)  |
+| `HOST`    | `127.0.0.1`              | Address to listen on. The default serves this computer only; use `0.0.0.0` to serve your network (the Docker image does) |
+| `ACCESS_TOKEN` | *(none)*            | Require a token. Open `http://host:port/?token=<it>` once per browser (it becomes a cookie), or send `Authorization: Bearer <it>` |
+| `ALLOWED_HOSTS` | *(none)*           | Extra host names to answer to, comma-separated - e.g. `maps.example.com` behind a reverse proxy. Loopback names and IP addresses always work |
+| `MAX_BODY_MB` | `32`                 | Largest map a save may send. Bigger saves are refused with a clear message, not dropped |
 
 ```bash
 PORT=8080 DB_PATH=/var/lib/mindspark/db.sqlite node server.js
 ```
+
+> **There are no user accounts.** Without `ACCESS_TOKEN`, anyone who can reach
+> the port can read and change every map - which is why the server listens on
+> `127.0.0.1` unless you set `HOST`. Writes from other websites are always
+> refused, and so are requests that name an unknown host (DNS rebinding). If you
+> expose it beyond your own machine, set `ACCESS_TOKEN` to a long random string.
 
 ## Deployment modes
 
@@ -274,11 +284,12 @@ A backend that wants to be discovered implements the worker's client contract:
 
 ```bash
 git clone <your-repo> mindspark && cd mindspark
-PORT=80 node server.js        # put nginx/Caddy in front for TLS
+PORT=80 HOST=0.0.0.0 ACCESS_TOKEN=<long-random-string> node server.js   # put nginx/Caddy in front for TLS
+# behind a proxy that forwards its own Host name, also: ALLOWED_HOSTS=maps.example.com
 
-# or Docker:
+# or Docker (the image already listens on 0.0.0.0):
 docker build -t mindspark .
-docker run -p 3000:3000 -v mindspark-data:/app/data mindspark
+docker run -p 3000:3000 -e ACCESS_TOKEN=<long-random-string> -v mindspark-data:/app/data mindspark
 ```
 
 Keep it running with systemd/pm2. Sample unit:

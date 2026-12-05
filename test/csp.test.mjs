@@ -83,9 +83,10 @@ describe('Content-Security-Policy stays in sync across the three deployments', (
 
   test('the token cannot be scripted or posted off-origin', () => {
     const meta = parse(metaPolicy());
-    // No external script host: an attacker cannot load their exfiltration
-    // payload, only inline it (which sanitizeInlineHTML is there to stop).
-    assert.deepEqual(meta['script-src'], ["'self'", "'unsafe-inline'"]);
+    // No external script host and no inline script: an attacker can neither load
+    // an exfiltration payload nor run one from an on*= handler smuggled into
+    // rendered markup (the Markdown preview once let one through).
+    assert.deepEqual(meta['script-src'], ["'self'"]);
     assert.ok(!meta['script-src'].includes("'unsafe-eval'"), 'unsafe-eval re-enables string-to-code');
     // connect-src must stay an allowlist - a wildcard would make the rest moot.
     assert.ok(meta['connect-src'] && meta['connect-src'].length > 1);

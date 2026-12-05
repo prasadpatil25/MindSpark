@@ -10,9 +10,19 @@
  * Requires Node.js >= 22 (for the built-in node:sqlite module).
  *
  * Environment variables (all optional):
- *   PORT     – HTTP port            (default 3000)
- *   DB_PATH  – SQLite database file (default ./data/mindspark.db)
- *   PUBLIC   – static files dir     (default ./public)
+ *   PORT          – HTTP port            (default 3000)
+ *   HOST          – address to listen on (default 127.0.0.1 - this machine only;
+ *                   0.0.0.0 to serve the network, ideally with ACCESS_TOKEN)
+ *   DB_PATH       – SQLite database file (default ./data/mindspark.db)
+ *   PUBLIC        – static files dir     (default ./public)
+ *   MAX_BODY_MB   – largest map a save may send, in MB (default 32)
+ *   ACCESS_TOKEN  – require this token: open /?token=<it> once per browser
+ *                   (sets a cookie), or send "Authorization: Bearer <it>"
+ *   ALLOWED_HOSTS – extra host names this server answers to, comma-separated,
+ *                   e.g. maps.example.com behind a reverse proxy ("*" = any)
+ *
+ * There are no accounts. Without ACCESS_TOKEN, anyone who can reach the port
+ * can read and change every map - which is why the default is 127.0.0.1.
  */
 
 'use strict';
@@ -21,9 +31,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const crypto = require('node:crypto');
+const net = require('node:net');
 const { DatabaseSync } = require('node:sqlite');
 
 const PORT = process.env.PORT || 3000;
+const HOST = (process.env.HOST || '127.0.0.1').trim();
+const MAX_BODY = Math.round((Number(process.env.MAX_BODY_MB) > 0 ? Number(process.env.MAX_BODY_MB) : 32) * 1048576);
+const ACCESS_TOKEN = (process.env.ACCESS_TOKEN || '').trim();
+const ALLOWED_HOSTS = new Set((process.env.ALLOWED_HOSTS || '').split(/[\s,]+/).map(h => h.trim().toLowerCase()).filter(Boolean));
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data', 'mindspark.db');
 // PUBLIC collides with a standard Windows env var of the same name
 // (C:\Users\Public) that every Windows machine inherits - reading it blindly
@@ -241,14 +256,25 @@ const isMapBody = (m) => !!m && typeof m === 'object' && !Array.isArray(m);
 // each chunk on its own, so any multi-byte character (emoji, Devanagari, CJK)
 // that straddles a chunk boundary came out as two U+FFFD - silent corruption
 // of every non-ASCII map bigger than one ~64 KB chunk.
+//
+// Over MAX_BODY the request is answered 413 rather than cut off. Destroying the
+// socket mid-upload (as it once did) reached the browser as a network error, so
+// the app said "can't reach the server" and retried the same map forever. The
+// rest of the body is read and thrown away so the 413 can actually be delivered;
+// only a body far past the limit (a client that is not going to stop) is cut.
+const DRAIN_MAX = 64 * 1048576;
+const tooLarge = () => { const e = new Error('map too large'); e.status = 413; return e; };
 const readBody = (req) => new Promise((resolve, reject) => {
-  const chunks = []; let size = 0;
+  const chunks = []; let size = 0, over = false;
+  if (Number(req.headers['content-length']) > MAX_BODY + DRAIN_MAX) { reject(tooLarge()); return; }
   req.on('data', c => {
     size += c.length;
-    if (size > 8e6) { req.destroy(); reject(new Error('payload too large')); return; }
+    if (over) { if (size > MAX_BODY + DRAIN_MAX) req.destroy(); return; }
+    if (size > MAX_BODY) { over = true; chunks.length = 0; return; }
     chunks.push(c);
   });
   req.on('end', () => {
+    if (over) { reject(tooLarge()); return; }
     const d = Buffer.concat(chunks).toString('utf8');
     try { resolve(d ? JSON.parse(d) : {}); }
     catch (e) { e.status = 400; reject(e); }   // the client's mistake, not a server error
@@ -278,6 +304,66 @@ function fileEntry(full, stat) {
   return row;
 }
 
+// ---- who may talk to this server -----------------------------------------
+// The server has no accounts, so three checks stand in front of it:
+//
+// Host: a page on another site can point its own domain at 127.0.0.1 (DNS
+// rebinding) and then read this server as if it were same-origin. Its requests
+// still carry that foreign name in Host, so only loopback names, IP literals
+// (a rebinding attack needs a domain) and ALLOWED_HOSTS are answered.
+//
+// Origin: a page on another site can send a plain-text POST here without any
+// preflight, and it used to create and overwrite maps. A write must come from
+// this origin (Sec-Fetch-Site, or Origin when an older browser sends no
+// Sec-Fetch-*). Non-browser clients send neither and are let through - the
+// GPT importer and curl among them.
+//
+// ACCESS_TOKEN, when set: everything but /healthz needs it.
+const hostName = (h) => {
+  try { return new URL('http://' + h).hostname.toLowerCase().replace(/^\[|\]$/g, ''); } catch { return null; }
+};
+function hostAllowed(req) {
+  const h = req.headers.host;
+  if (!h) return true;                     // HTTP/1.0 tools; every browser sends Host
+  const name = hostName(h);
+  if (!name) return false;
+  if (name === 'localhost' || name.endsWith('.localhost') || net.isIP(name)) return true;
+  return ALLOWED_HOSTS.has('*') || ALLOWED_HOSTS.has(name);
+}
+function writeFromThisOrigin(req) {
+  const site = req.headers['sec-fetch-site'];
+  if (site) return site === 'same-origin' || site === 'none';
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  if (origin === 'null') return false;
+  let o; try { o = new URL(origin); } catch { return false; }
+  const own = [req.headers.host, req.headers['x-forwarded-host']].filter(Boolean)
+    .map(h => String(h).split(',')[0].trim().toLowerCase());
+  return own.includes(o.host.toLowerCase()) || ALLOWED_HOSTS.has(o.hostname.toLowerCase());
+}
+const TOKEN_COOKIE = 'mindspark_token';
+const sameSecret = (a, b) => {
+  const h = s => crypto.createHash('sha256').update(String(s)).digest();
+  return crypto.timingSafeEqual(h(a), h(b));
+};
+function hasToken(req) {
+  const auth = req.headers.authorization || '';
+  if (/^Bearer\s+/i.test(auth) && sameSecret(auth.replace(/^Bearer\s+/i, ''), ACCESS_TOKEN)) return true;
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === TOKEN_COOKIE) {
+      let v = part.slice(i + 1).trim();
+      try { v = decodeURIComponent(v); } catch { /* compare as sent */ }
+      if (sameSecret(v, ACCESS_TOKEN)) return true;
+    }
+  }
+  return false;
+}
+const deniedPage = (title, body) => `<!doctype html><meta charset=utf-8><title>${title}</title>
+  <style>body{font-family:system-ui;max-width:640px;margin:60px auto;padding:0 24px;line-height:1.6;color:#23201b}
+  code{background:#f0ece3;padding:2px 6px;border-radius:5px}h1{color:#b8451f}</style><h1>${title}</h1>${body}`;
+const wantsHtml = (req) => /text\/html/.test(req.headers.accept || '');
+
 // ---- server --------------------------------------------------------------
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
@@ -288,9 +374,9 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-Frame-Options', 'DENY');
   // Defense-in-depth CSP. Permits everything the app actually uses (self,
-  // inline styles/script for the bootstrap, Google Fonts, data:/blob: images,
+  // inline styles, Google Fonts, data:/blob: images,
   // and the GitHub API for cloud mode) while blocking external script/exfil
-  // origins, framing, and plugins. Relax if you self-host extra integrations.
+  // origins, inline script and on*= handlers, framing, and plugins. Relax if you self-host extra integrations.
   //
   // This header only covers server mode. The static deployments can't send
   // headers, so the same policy is duplicated in public/index.html (<meta>) and
@@ -299,7 +385,7 @@ const server = http.createServer(async (req, res) => {
   // collab Worker origin, which server mode never contacts.
   res.setHeader('Content-Security-Policy', withExtraConnect([
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline'",
+    "script-src 'self'",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' https://fonts.gstatic.com",
     "img-src 'self' data: blob: https://avatars.githubusercontent.com https://icons.duckduckgo.com",
@@ -311,6 +397,49 @@ const server = http.createServer(async (req, res) => {
   ].join('; ')));
 
   try {
+    // ----- access -----
+    if (!hostAllowed(req)) {
+      const name = hostName(req.headers.host) || req.headers.host;
+      return wantsHtml(req)
+        ? send(res, 403, deniedPage('Unknown host name', `<p>This MindSpark server does not answer to <code>${String(name).replace(/[<>&"]/g, '')}</code>.</p>
+            <p>If that is your own domain (a reverse proxy, say), start the server with <code>ALLOWED_HOSTS=${String(name).replace(/[<>&"]/g, '')}</code>.</p>`), 'text/html')
+        : send(res, 403, { error: 'host not allowed - set ALLOWED_HOSTS on the server' });
+    }
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !writeFromThisOrigin(req)) {
+      return send(res, 403, { error: 'cross-site write refused' });
+    }
+    // Pages and the API need the token; the app's own code, styles and icons are
+    // public anyway, and a browser fetches some of them (the manifest) without
+    // cookies, so gating those would only break installing the app.
+    const gated = p.startsWith('/api/') || p.endsWith('/') || /\.html?$/i.test(p);
+    if (ACCESS_TOKEN && gated) {
+      const given = url.searchParams.get('token');
+      if (given != null && req.method === 'GET') {
+        if (!sameSecret(given, ACCESS_TOKEN)) {
+          return send(res, 401, deniedPage('Wrong access token', '<p>Check the link the server printed when it started.</p>'), 'text/html');
+        }
+        // Remember it for this browser, then drop it from the address bar.
+        url.searchParams.delete('token');
+        const secure = (req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https' ? '; Secure' : '';
+        res.writeHead(302, {
+          'Set-Cookie': `${TOKEN_COOKIE}=${encodeURIComponent(ACCESS_TOKEN)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000${secure}`,
+          // Relative, so it lands right behind a reverse proxy at a sub-path, and
+          // one path segment, so it can never become //other-site.
+          'Location': './' + (url.pathname.split('/').pop() || '') + url.search,
+          'Cache-Control': 'no-store',
+        });
+        return res.end();
+      }
+      // /api/import keeps its own IMPORT_TOKEN when that is set (a GPT action holds it).
+      const importOwnToken = p === '/api/import' && process.env.IMPORT_TOKEN;
+      if (!importOwnToken && !hasToken(req)) {
+        res.setHeader('Cache-Control', 'no-store');
+        return wantsHtml(req)
+          ? send(res, 401, deniedPage('Access token needed', '<p>This MindSpark server is protected. Open the link the server printed when it started - it ends in <code>?token=…</code> - once in this browser.</p>'), 'text/html')
+          : send(res, 401, { error: 'access token required' });
+      }
+    }
+
     // ----- API -----
     if (p === '/api/maps' && req.method === 'GET') return send(res, 200, Q.list.all());
 
@@ -418,7 +547,9 @@ const server = http.createServer(async (req, res) => {
     }
     send(res, 404, { error: 'not found' });
   } catch (e) {
-    send(res, (e && e.status) || 500, { error: String(e && e.message || e) });
+    const status = (e && e.status) || 500;
+    if (status === 413) res.setHeader('Connection', 'close');
+    send(res, status, status === 413 ? { error: 'map too large', limitBytes: MAX_BODY } : { error: String(e && e.message || e) });
   }
 });
 
@@ -435,8 +566,15 @@ server.on('error', (e) => {
 // The launcher waits for 'listening' before it opens a browser.
 module.exports = server;
 
-server.listen(PORT, () => {
-  console.log(`\n  MindSpark running → http://localhost:${PORT}`);
+const LOOPBACK = HOST === 'localhost' || /^127\./.test(HOST) || HOST === '::1';
+server.listen(PORT, HOST, () => {
+  const shown = LOOPBACK ? 'localhost' : (HOST === '0.0.0.0' || HOST === '::' ? 'localhost' : HOST);
+  console.log(`\n  MindSpark running → http://${shown}:${PORT}${ACCESS_TOKEN ? '/?token=' + encodeURIComponent(ACCESS_TOKEN) : ''}`);
+  console.log(`  Listening on      → ${HOST}:${PORT}${LOOPBACK ? '  (this computer only)' : ''}`);
+  if (!LOOPBACK && !ACCESS_TOKEN) {
+    console.log(`\n  ⚠  Reachable from other machines with no ACCESS_TOKEN: anyone who can reach`);
+    console.log(`     this port can read and change every map. Set ACCESS_TOKEN, or HOST=127.0.0.1.`);
+  }
   console.log(`  Database          → ${DB_PATH}`);
   const ok = fs.existsSync(path.join(PUBLIC, 'index.html'));
   console.log(`  Frontend          → ${PUBLIC}  ${ok ? '✓ found' : '✗ NOT FOUND'}`);

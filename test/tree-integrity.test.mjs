@@ -20,7 +20,7 @@ let n = 0;
 const deps = {
   uid: () => 'fresh' + (++n),
   SAFE_COLOR_RE: extractConst('SAFE_COLOR_RE'), SAFE_ID_RE: extractConst('SAFE_ID_RE'),
-  SAFE_IMAGE_RE: extractConst('SAFE_IMAGE_RE'), NODE_ALIGNS: extractConst('NODE_ALIGNS'),
+  SAFE_IMAGE_RE: extractConst('SAFE_IMAGE_RE'), MAX_IMAGE_LOAD_CHARS: extractConst('MAX_IMAGE_LOAD_CHARS'), NODE_ALIGNS: extractConst('NODE_ALIGNS'),
   UNSAFE_NODE_IDS: extractConst('UNSAFE_NODE_IDS'), COLLAB_META_KEYS: extractConst('COLLAB_META_KEYS'),
 };
 const { sanitizeMapData, applyCollabOps, stripRuntimeFields } = loadFns(

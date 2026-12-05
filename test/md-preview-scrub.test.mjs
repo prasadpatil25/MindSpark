@@ -14,7 +14,7 @@ const { mdToHtml, scrubRawHtmlBlock } = loadFns(
   ['mdToHtml', 'stripIndent', 'scrubRawHtmlBlock', 'mdInlineToHtmlWithMath', 'renderMdList', 'mdInlineToHtml', 'escapeHtml',
    'parseMapOptionsFrontmatter', 'parseFrontmatterFields', 'frontmatterFieldsToHtml'],
   { INLINE_HTML_RE: extractConst('INLINE_HTML_RE'), ENTITY_RE: extractConst('ENTITY_RE') });
-const { safeImageUrl } = loadFns(['safeImageUrl'], { SAFE_IMAGE_RE: extractConst('SAFE_IMAGE_RE') });
+const { safeImageUrl } = loadFns(['safeImageUrl'], { SAFE_IMAGE_RE: extractConst('SAFE_IMAGE_RE'), MAX_IMAGE_LOAD_CHARS: extractConst('MAX_IMAGE_LOAD_CHARS') });
 
 // No event-handler attribute and no script-capable URL may survive.
 const assertInert = (html, label) => {

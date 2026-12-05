@@ -22,7 +22,7 @@ const { applyCollabOps } = loadFns(
   {
     SAFE_COLOR_RE: extractConst('SAFE_COLOR_RE'),
     SAFE_ID_RE: extractConst('SAFE_ID_RE'),
-    SAFE_IMAGE_RE: extractConst('SAFE_IMAGE_RE'),
+    SAFE_IMAGE_RE: extractConst('SAFE_IMAGE_RE'), MAX_IMAGE_LOAD_CHARS: extractConst('MAX_IMAGE_LOAD_CHARS'),
     NODE_ALIGNS: extractConst('NODE_ALIGNS'),
     COLLAB_META_KEYS: extractConst('COLLAB_META_KEYS'),
   });

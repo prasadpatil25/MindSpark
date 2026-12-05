@@ -69,7 +69,9 @@ if (isPkg) {
 
 process.env.PORT = String(PORT);
 
-const serverUrl = `http://localhost:${PORT}`;
+// With ACCESS_TOKEN set, the first visit carries it once; the server turns it
+// into a cookie and drops it from the address bar.
+const serverUrl = `http://localhost:${PORT}` + (process.env.ACCESS_TOKEN ? '/?token=' + encodeURIComponent(process.env.ACCESS_TOKEN.trim()) : '');
 
 try {
   // Requiring it starts it (server.listen()); open the browser once it listens -
