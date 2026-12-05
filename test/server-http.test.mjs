@@ -391,3 +391,73 @@ describe('ACCESS_TOKEN', () => {
     assert.equal((await raw3('/healthz', { Host: 'other.example.com' })).statusCode, 403);
   });
 });
+
+// Two tabs, or two people on one server, used to overwrite each other's saves
+// without a word. Every map now has a revision; a save names the one it last
+// saw (If-Match) and gets 409 if the map changed since. A save that names none
+// (an older client, a script, /api/import) works as it always did.
+describe('self-hosted server - save conflicts', () => {
+  const put = (id, body, rev) => fetch(base + '/api/maps/' + id, {
+    method: 'PUT', body: JSON.stringify(body),
+    headers: { 'Content-Type': 'application/json', ...(rev == null ? {} : { 'If-Match': '"' + rev + '"' }) },
+  });
+  const map = text => ({ title: 'C', nodes: { r: { id: 'r', text, parent: null } }, rootId: 'r' });
+  const etag = r => Number(/(\d+)/.exec(r.headers.get('etag'))[1]);
+
+  test('GET and PUT report the revision, and each write bumps it', async () => {
+    const r1 = await put('rev1', map('a'));
+    assert.equal(r1.status, 200);
+    const b1 = await r1.json();
+    assert.equal(b1.rev, 1);
+    assert.equal(etag(r1), 1);
+    assert.equal(etag(await fetch(base + '/api/maps/rev1')), 1);
+    assert.equal((await (await put('rev1', map('b'), 1)).json()).rev, 2);
+  });
+
+  test('a save from a tab that missed a change is refused with the current revision', async () => {
+    await put('rev2', map('a'));                                   // rev 1: both tabs read this
+    assert.equal((await put('rev2', map('tab A'), 1)).status, 200); // rev 2
+    const stale = await put('rev2', map('tab B'), 1);
+    assert.equal(stale.status, 409);
+    assert.deepEqual(await stale.json(), { error: 'conflict', rev: 2 });
+    const kept = await (await fetch(base + '/api/maps/rev2')).json();
+    assert.equal(kept.nodes.r.text, 'tab A', 'the other tab\'s change survives');
+    // Having seen the conflict, tab B may overwrite deliberately with the new revision.
+    assert.equal((await put('rev2', map('tab B'), 2)).status, 200);
+  });
+
+  test('POST honours If-Match too, so it is no way around the check', async () => {
+    await put('rev3', map('a'));
+    await put('rev3', map('b'), 1);
+    const r = await fetch(base + '/api/maps', { method: 'POST', body: JSON.stringify({ id: 'rev3', ...map('c') }),
+      headers: { 'Content-Type': 'application/json', 'If-Match': '"1"' } });
+    assert.equal(r.status, 409);
+  });
+
+  test('a save without If-Match, or of a map deleted meanwhile, goes through as before', async () => {
+    await put('rev4', map('a'));
+    await put('rev4', map('b'), 1);
+    assert.equal((await put('rev4', map('no header'))).status, 200);
+    await fetch(base + '/api/maps/rev4', { method: 'DELETE' });
+    assert.equal((await put('rev4', map('back'), 7)).status, 200);
+  });
+
+  test('a database made before revisions existed is upgraded in place', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const old = join(dir, 'old-schema.db');
+    const db = new DatabaseSync(old);
+    db.exec(`CREATE TABLE maps (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT 'Untitled map', color TEXT, data TEXT NOT NULL, updated INTEGER NOT NULL);`);
+    db.prepare('INSERT INTO maps (id,title,color,data,updated) VALUES (?,?,?,?,?)').run('legacy', 'L', null, JSON.stringify({ id: 'legacy', title: 'L', nodes: {} }), 1);
+    db.close();
+    const p = 30000 + Math.floor(Math.random() * 20000);
+    const env = { ...process.env, PORT: String(p), DB_PATH: old };
+    for (const k of ['HOST', 'ACCESS_TOKEN', 'ALLOWED_HOSTS', 'IMPORT_TOKEN']) delete env[k];
+    const srv = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(ROOT, 'server.js')], { env, stdio: 'ignore' });
+    try {
+      await waitFor(`http://127.0.0.1:${p}/healthz`);
+      const r = await fetch(`http://127.0.0.1:${p}/api/maps/legacy`);
+      assert.equal(r.status, 200);
+      assert.equal(etag(r), 1);
+    } finally { srv.kill(); await new Promise(r => srv.once('exit', r)); }
+  });
+});

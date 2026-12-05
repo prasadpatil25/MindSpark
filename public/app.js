@@ -56,25 +56,63 @@ const ServerStore = {
     return r.status===204?null:r.json();
   },
   async list(){ try{ return await this._j('api/maps'); }catch(e){ return []; } },
-  async get(id){ try{ return await this._j('api/maps/'+id); }catch(e){ return null; } },
-  async save(map){
+  // The server's revision of each map this tab has read or written (its ETag).
+  // A save names it (If-Match), so a save from a tab that missed a change made
+  // elsewhere - another tab, another person on the same server - is refused
+  // with 409 instead of silently overwriting that change. Cloud mode does the
+  // same with the file's sha.
+  _rev: new Map(),
+  _saving: new Map(),
+  _noteRev(id, etag){ const m=/(\d+)/.exec(etag||''); if(m) this._rev.set(id, Number(m[1])); },
+  async get(id){
+    try{
+      const r=await fetch(appUrl('api/maps/'+encodeURIComponent(id)));
+      if(!r.ok) return null;
+      const m=await r.json();
+      this._noteRev(id, r.headers.get('ETag'));
+      return m;
+    }catch(e){ return null; }
+  },
+  // One save per map at a time: two of this tab's own saves overlapping would
+  // otherwise send the same revision and the second would look like a conflict.
+  save(map){
+    const id=map.id, prev=this._saving.get(id)||Promise.resolve();
+    const p=prev.then(()=>this._save(map), ()=>this._save(map));
+    this._saving.set(id, p);
+    const done=()=>{ if(this._saving.get(id)===p) this._saving.delete(id); };
+    p.then(done, done);
+    return p;
+  },
+  async _save(map){
     map.updated=Date.now();
     const body=JSON.stringify(map);
     // keepalive lets a save started as the page closes finish anyway. Browsers
     // cap such a request at 64 KB, so a bigger map relies on the unload prompt.
     const keepalive = body.length*3 < 60000 || new Blob([body]).size < 60000;
+    const headers={'Content-Type':'application/json'};
+    if(this._rev.has(map.id)) headers['If-Match']='"'+this._rev.get(map.id)+'"';
+    const opt={method:'PUT',headers,body,keepalive};
     try{
-      try{ await this._j('api/maps/'+map.id,{method:'PUT',headers:{'Content-Type':'application/json'},body,keepalive}); }
-      catch(e){ if(e.status===413) throw e; await this._j('api/maps',{method:'POST',headers:{'Content-Type':'application/json'},body,keepalive}); }
+      let res;
+      try{ res=await this._j('api/maps/'+encodeURIComponent(map.id), opt); }
+      catch(e){ if(e.status===413 || e.status===409) throw e; res=await this._j('api/maps',{...opt, method:'POST'}); }
+      if(res && Number.isInteger(res.rev)) this._rev.set(map.id, res.rev);
     }catch(e){
       // The server refuses bodies over its limit (MAX_BODY_MB). That used to drop
       // the connection, which read as "can't reach the server" forever. Say what
       // it is, so the save runner stops retrying and the user knows what to do.
       if(e && e.status===413) throw serverTooLargeError(new Blob([body]).size, e.body && e.body.limitBytes);
+      if(e && e.status===409){
+        // Changed elsewhere. Adopt the server's revision so the user's next save
+        // goes through deliberately - the same choice cloud mode offers.
+        if(e.body && Number.isInteger(e.body.rev)) this._rev.set(map.id, e.body.rev);
+        const ce=new Error('This map was changed elsewhere - reload it to see those changes, or keep editing and your next save will overwrite them.');
+        ce.conflict=true; throw ce;
+      }
       throw e;
     }
   },
-  async remove(id){ try{ await this._j('api/maps/'+id,{method:'DELETE'}); }catch(e){ console.warn('map delete failed on the server; it is gone locally but may still exist remotely:', e.message); } },
+  async remove(id){ this._rev.delete(id); try{ await this._j('api/maps/'+id,{method:'DELETE'}); }catch(e){ console.warn('map delete failed on the server; it is gone locally but may still exist remotely:', e.message); } },
   // Version history (SQLite-backed snapshots)
   async history(id){ try{ return await this._j('api/maps/'+id+'/versions'); }catch(e){ return []; } },
   async version(id, ref){ try{ return await this._j('api/maps/'+id+'/versions/'+ref); }catch(e){ return null; } }
@@ -8382,12 +8420,28 @@ function createMap(){
   refreshList();
   setTimeout(()=>startEdit(rid),120);
 }
+// A map id becomes part of an API URL and of a repository path (maps/<id>.json).
+// uid() makes [a-z0-9] ids, but a cloud repository's file names can be anything
+// (orphan recovery takes ids from them), so only what could leave that path or
+// that URL segment is refused - a hand-edited ?map=../_index, say.
+function isSafeMapId(id){
+  return typeof id==='string' && id.length>0 && id.length<=120 && id!=='.' && id!=='..'
+    && !/[\/\\?#%\u0000-\u001f\u007f]/.test(id);
+}
+// Bumped by every loadMap(). Two quick clicks fetch two maps; the slower reply
+// used to win, so the map on screen was not the one last clicked.
+let _loadSeq = 0;
 async function loadMap(id){
+  if(!isSafeMapId(id)){ toast('Map not found'); return false; }
   if(!leaveLiveForSwitch()) return;
+  const seq=++_loadSeq;
   endHistoryPreview(false);
   exitSharedMode();            // if we were viewing a shared map, leave it cleanly
   let m=null;
-  try{ m=await Store.get(id); }catch(e){ if(window.MINDSPARK_HOST) throw e; toast('Could not load map'); return false; }
+  try{ m=await Store.get(id); }catch(e){ if(seq!==_loadSeq) return true; if(window.MINDSPARK_HOST) throw e; toast('Could not load map'); return false; }
+  // A later loadMap() owns the screen now. True, not false: a caller that falls
+  // back to another map on false (boot) must not override the user's click.
+  if(seq!==_loadSeq) return true;
   if(!m){ toast('Map not found'); return false; }
   // Legacy migration: old maps may still store `comment` - promote it to `notes`
   for(const n of Object.values(m.nodes||{})){
@@ -8821,7 +8875,75 @@ function sanitizeNodeFields(n){
 // Map-level fields a live-session peer may change. Anything else - id,
 // _ephemeral, _cloudEdit... - would let a peer point the host's autosave at a
 // different map or flip local-only state, so it is ignored.
-const COLLAB_META_KEYS = new Set(['title','color','rootId','links','layout','vars','style']);
+// The map's layout and look settings travel with a live session too, as they do
+// with a share link and a shared cloud map: without them a guest saw the host's
+// map in default spacing and colours, and "Save a copy" kept none of them.
+const COLLAB_CONFIG_KEYS = ['layoutParams','layoutConfig','styleConfig','lookConfig','themeConfig'];
+const COLLAB_META_KEYS = new Set(['title','color','rootId','links','layout','vars','style','layoutParams','layoutConfig','styleConfig','lookConfig','themeConfig']);   // the base keys plus COLLAB_CONFIG_KEYS
+// What a live session shares of a map, as a detached copy.
+function collabSnap(m){
+  const c = o => (o == null ? o : JSON.parse(JSON.stringify(o)));
+  const s = { nodes:c(m.nodes), rootId:m.rootId, title:m.title, color:m.color,
+              links:c(m.links||[]), layout:m.layout, vars:c(m.vars||{}), style:c(m.style) };
+  for(const k of COLLAB_CONFIG_KEYS) if(m[k] != null) s[k] = c(m[k]);
+  return s;
+}
+// The per-node ops that turn snapshot `prev` into `cur`.
+function collabDiff(prev, cur){
+  const ops=[];
+  for(const id in cur.nodes){ const a=prev.nodes[id], b=cur.nodes[id];
+    if(!a || JSON.stringify(a)!==JSON.stringify(b)) ops.push({t:'node', id, n:b}); }
+  for(const id in prev.nodes){ if(!cur.nodes[id]) ops.push({t:'del', id}); }
+  if(prev.title!==cur.title)  ops.push({t:'meta', k:'title',  v:cur.title});
+  if(prev.color!==cur.color)  ops.push({t:'meta', k:'color',  v:cur.color});
+  if(prev.rootId!==cur.rootId)ops.push({t:'meta', k:'rootId', v:cur.rootId});
+  if(JSON.stringify(prev.links||[])!==JSON.stringify(cur.links||[])) ops.push({t:'meta', k:'links', v:cur.links});
+  if(prev.layout!==cur.layout) ops.push({t:'meta', k:'layout', v:cur.layout});
+  if(JSON.stringify(prev.vars||{})!==JSON.stringify(cur.vars||{})) ops.push({t:'meta', k:'vars', v:cur.vars});
+  if(JSON.stringify(prev.style)!==JSON.stringify(cur.style)) ops.push({t:'meta', k:'style', v:cur.style});
+  for(const k of COLLAB_CONFIG_KEYS)
+    if(JSON.stringify(prev[k])!==JSON.stringify(cur[k])) ops.push({t:'meta', k, v:cur[k]==null ? null : cur[k]});
+  return ops;
+}
+// After a dropped connection. `base` is the last state this tab and the room
+// agreed on, `theirs` the room's latest snapshot (what peers did meanwhile, or
+// null if it has none), `mine` this tab's map (what we did meanwhile). Peers'
+// changes are applied first and ours on top, so a node both sides edited keeps
+// ours - the same last-write-wins the live ops use - and nothing either side
+// did while apart is lost.
+function collabReconcile(base, theirs, mine){
+  return { remote: theirs ? collabDiff(base, theirs) : [], local: collabDiff(base, mine) };
+}
+// Messages over this many characters go in parts. The room stores a snapshot in
+// one value and a SQLite-backed Durable Object refuses a value over 8 MB (and
+// closes a socket on a received message over 32 MiB); a map with a few attached
+// images passed that, so late joiners got an old or empty map. 1M characters
+// is at most about 3 MB as UTF-8. The room's side is in worker/collab-http.js.
+const COLLAB_PART_CHARS = 1000000;
+const COLLAB_MAX_PARTS = 64;
+function collabSplit(s, kind, id){
+  const n = Math.ceil(s.length / COLLAB_PART_CHARS);
+  if(n > COLLAB_MAX_PARTS) return [];                       // too large to share at all
+  const out=[];
+  for(let i=0;i<n;i++) out.push({ t:'part', k:kind, id, i, n, d:s.slice(i*COLLAB_PART_CHARS, (i+1)*COLLAB_PART_CHARS) });
+  return out;
+}
+// Collects parts until a message is whole: returns its text on the last part,
+// otherwise null. Parts are keyed by sender, so two peers' messages never mix.
+function collabAssemble(buf, m, now){
+  if(!m || typeof m.id!=='string' || !Number.isInteger(m.n) || !Number.isInteger(m.i)
+     || m.n<1 || m.n>COLLAB_MAX_PARTS || m.i<0 || m.i>=m.n || typeof m.d!=='string') return null;
+  const key=(m.from ? 'peer:'+m.from : 'room')+':'+m.id;
+  let e=buf.get(key);
+  if(!e || e.n!==m.n){ e={ n:m.n, got:0, parts:new Array(m.n), t:now }; buf.set(key, e); }
+  if(e.parts[m.i]==null){ e.parts[m.i]=m.d; e.got++; }
+  e.t=now;
+  if(e.got<e.n) return null;
+  buf.delete(key);
+  return e.parts.join('');
+}
+// Parts of a message that never completed (its sender dropped) are let go.
+function collabPruneParts(buf, now, ttl){ for(const [k,e] of buf) if(now-e.t>ttl) buf.delete(k); }
 // Apply a peer's ops to map m. A peer is as untrusted as a share link, so a
 // node op goes through the same field checks as a loaded map, and an id that
 // could not be a node key (__proto__, markup) is refused outright.
@@ -8846,7 +8968,8 @@ function applyCollabOps(m, ops){
       else if(op.k === 'rootId'){ if(okId(v)) m.rootId = v; }
       else if(op.k === 'links'){ if(Array.isArray(v)) m.links = v.filter(l => l && typeof l === 'object' && okId(l.from) && okId(l.to)); }
       else if(op.k === 'layout'){ if(typeof v === 'string') m.layout = v; }
-      else m[op.k] = v;   // vars, style: trusted exactly as far as the snapshot path trusts them
+      else if(v == null && COLLAB_CONFIG_KEYS.includes(op.k)) delete m[op.k];   // a setting put back to its default
+      else m[op.k] = v;   // vars, style, layout/look settings: trusted exactly as far as the snapshot path (and a shared cloud map) trusts them
     }
   }
   // A peer can re-parent any node, the root included - so the tree invariant is
@@ -18003,7 +18126,7 @@ async function consumePendingImport(){
   map=sanitizeMapData({ id, title:(p.title||'Shared map')+' (copy)', titleAuto:false, color:p.color||'#e0613a',
         style:p.style, layout:p.layout, rootId:p.rootId, nodes:p.nodes||{},
         links:p.links||[], vars:p.vars||{}, updated:Date.now(),
-        layoutConfig:p.layoutConfig, styleConfig:p.styleConfig, lookConfig:p.lookConfig, themeConfig:p.themeConfig });   // an editable copy keeps the map's settings
+        layoutParams:p.layoutParams, layoutConfig:p.layoutConfig, styleConfig:p.styleConfig, lookConfig:p.lookConfig, themeConfig:p.themeConfig });   // an editable copy keeps the map's settings - layoutParams included: without it a tree-table preset's spacing reverted to the default
   sel=map.rootId; history=[]; hpos=-1; pushHistory();
   $('#mapTitle').value=map.title;
   render(); fit();
@@ -18019,14 +18142,21 @@ async function consumePendingImport(){
    ops + presence cursors from the room's Durable Object. No Yjs, no deps.
    ============================================================================ */
 const Collab = (function(){
-  let ws=null, me=null, room=null, active=false, applying=false, joiner=false, firstSnap=true;
-  let shadow=null, snapTimer=0, curThrottle=0, pingTimer=0, reapTimer=0;
+  let ws=null, me=null, room=null, active=false, applying=false, joiner=false, firstSnap=true, hostMode=false;
+  let shadow=null, snapTimer=0, curThrottle=0, pingTimer=0, reapTimer=0, opTimer=0, looping=false;
+  // A session lasts from start/join until stop(): `room` stays set all that
+  // time. A socket that drops after it had opened is reopened with back-off
+  // (it used to end the session without a word: the pill vanished and every
+  // later edit stayed local). `resync` marks the first room snapshot after a
+  // reopen, which is reconciled with what this tab did while it was away.
+  let opened=false, retryTimer=0, retries=0, resync=false, awaitingRoomSnap=false, snapWaitTimer=0, partSeq=0, warnedTooBig=false;
+  const RETRY_MS=[1000,2000,5000,10000,20000,30000];
+  const parts=new Map();                    // incomplete multi-part messages, by sender
   const peers=new Map();                    // id -> {color,name,x,y,el}
   let layer=null, pill=null;
 
   const clone = o => JSON.parse(JSON.stringify(o));
-  const snap  = () => ({ nodes:clone(map.nodes), rootId:map.rootId, title:map.title, color:map.color,
-                         links:clone(map.links||[]), layout:map.layout, vars:clone(map.vars||{}), style:map.style });
+  const snap  = () => collabSnap(map);
   // The identity rides on the upgrade URL: a room that has an access list is
   // gated on the socket exactly like the HTTP API (read to join, write to
   // change anything). No identity = anonymous, which open rooms still accept.
@@ -18049,61 +18179,155 @@ const Collab = (function(){
   }
   function updatePill(){
     ensureUI();
-    if(!active){ pill.style.display='none'; return; }
+    if(!room || !opened){ pill.style.display='none'; return; }
     pill.style.display='flex';
     const dots=pill.querySelector('.cp-dots'); dots.innerHTML='';
     const add=(c,t)=>{ const d=document.createElement('i'); d.className='cp-dot'; d.style.background=c; d.title=t; dots.appendChild(d); };
     add(me?me.color:'#999','You');
-    peers.forEach(p=>add(p.color, p.name||'Guest'));
-    const n=peers.size+1;
-    pill.querySelector('.cp-txt').textContent='Live · '+n+(n===1?' person':' people');
+    if(!active){ pill.querySelector('.cp-txt').textContent='Reconnecting…'; }
+    else {
+      peers.forEach(p=>add(p.color, p.name||'Guest'));
+      const n=peers.size+1;
+      pill.querySelector('.cp-txt').textContent='Live · '+n+(n===1?' person':' people');
+    }
     const sv=pill.querySelector('.cp-save'); if(sv) sv.style.display=(map&&map._ephemeral)?'':'none';   // only guests fork a copy
   }
 
   function startHost(){
     if(!map||!map.id){ toast('Open a map first'); return; }
-    if(active){ copyLink(); toast('Invite link copied'); return; }
+    if(room){ copyLink(); toast('Invite link copied'); return; }
     joiner=false; firstSnap=false; connect(map.id, true);
   }
   function join(roomId){ joiner=true; firstSnap=true; connect(roomId, false); }
 
-  async function connect(roomId, asHost){
-    await ensureCollabIdentity();   // so wsUrl() can carry the identity; a no-op when nobody is signed in
-    const url=wsUrl(roomId); if(!url){ toast('Live editing isn\u2019t configured'); return; }
-    room=roomId;
-    try{ ws=new WebSocket(url); }catch(e){ toast('Could not start live session'); return; }
-    ws.onopen=()=>{ active=true; shadow=snap();
-      if(asHost){ send({t:'snapshot', map:snap()}); copyLink(); toast('Live session started - link copied'); }
-      bindCursor(); updatePill(); loop();
-      pingTimer=setInterval(()=>send({t:'ping'}), 6000);   // heartbeat so peers know we\u2019re alive
-      reapTimer=setInterval(reapStale, 5000);              // drop cursors of peers gone silent (network drop)
-    };
-    ws.onmessage=ev=>onMessage(ev.data);
-    ws.onclose=()=>{ active=false; clearCursors(); updatePill(); };
-    ws.onerror=()=>{ toast('Live connection error'); };
+  function connect(roomId, asHost){
+    room=roomId; hostMode=asHost; opened=false; retries=0; resync=false;
+    return open();
   }
-  function stop(notify){ clearInterval(pingTimer); clearInterval(reapTimer); clearTimeout(opTimer); clearTimeout(snapTimer); if(ws){ try{ ws.close(); }catch(e){} } ws=null; active=false; room=null; peers.clear(); clearCursors(); updatePill(); if(notify) toast('Left live session'); }
-  function send(o){ if(ws&&ws.readyState===1){ try{ ws.send(JSON.stringify(o)); }catch(e){ console.warn('live-session send failed; this edit was not broadcast:', e.message); } } }
+  async function open(){
+    const r=room;
+    await ensureCollabIdentity();   // so wsUrl() can carry the identity (refreshed on every reopen); a no-op when nobody is signed in
+    if(room!==r || ws) return;      // left, or already reopened, while that ran
+    const url=wsUrl(r);
+    if(!url){ toast('Live editing isn’t configured'); room=null; return; }
+    let sock;
+    try{ sock=new WebSocket(url); }catch(e){ dropped(); return; }
+    ws=sock;
+    // Every handler checks it still belongs to the current socket: an old one's
+    // late close must not tear down its replacement.
+    sock.onopen=()=>{
+      if(sock!==ws) return;
+      const again=opened;
+      opened=true; active=true; retries=0; parts.clear();
+      clearTimers();
+      pingTimer=setInterval(()=>send({t:'ping'}), 6000);   // heartbeat so peers know we’re alive
+      reapTimer=setInterval(reapStale, 5000);              // drop cursors of peers gone silent (network drop)
+      if(again){ resync=true; toast('Live session reconnected'); }   // the welcome's snapshot is reconciled, then ours goes out
+      else {
+        shadow=snap();
+        if(hostMode){ send({t:'snapshot', map:snap()}); copyLink(); toast('Live session started - link copied'); }
+      }
+      bindCursor(); updatePill(); if(!looping) loop();
+    };
+    sock.onmessage=ev=>{ if(sock===ws) onMessage(ev.data); };
+    sock.onclose=()=>{ if(sock===ws) dropped(); };
+    sock.onerror=()=>{};            // a close always follows, and dropped() decides what to say
+  }
+  function clearTimers(){
+    clearInterval(pingTimer); clearInterval(reapTimer); clearTimeout(opTimer); clearTimeout(snapTimer); clearTimeout(snapWaitTimer);
+    pingTimer=reapTimer=opTimer=snapTimer=snapWaitTimer=0;
+  }
+  function dropped(){
+    clearTimers(); clearTimeout(retryTimer); retryTimer=0;
+    ws=null; active=false; resync=false; awaitingRoomSnap=false;
+    clearCursors(); peers.clear(); parts.clear();
+    if(!room){ updatePill(); return; }
+    if(!opened){                    // never got in: refused, or no network at all
+      room=null; updatePill(); toast('Could not connect to the live session'); return;
+    }
+    updatePill();                   // "Reconnecting..." - edits made meanwhile are kept and sent on reconnect
+    retryTimer=setTimeout(()=>{ retryTimer=0; open(); }, RETRY_MS[Math.min(retries, RETRY_MS.length-1)]);
+    retries++;
+  }
+  function stop(notify){
+    clearTimers(); clearTimeout(retryTimer); retryTimer=0;
+    const s=ws; ws=null; room=null; active=false; opened=false; resync=false; awaitingRoomSnap=false;
+    if(s){ try{ s.close(); }catch(e){} }
+    peers.clear(); parts.clear(); clearCursors(); updatePill(); if(notify) toast('Left live session');
+  }
+  // Sends one message, in parts if it is too large for one. Returns whether it went.
+  function send(o){
+    if(!ws||ws.readyState!==1) return false;
+    try{
+      const s=JSON.stringify(o);
+      if(s.length<=COLLAB_PART_CHARS){ ws.send(s); return true; }
+      const pieces=collabSplit(s, o.t, ((me&&me.id)||'me')+'-'+(++partSeq));
+      if(!pieces.length){
+        if(!warnedTooBig){ warnedTooBig=true; toast('This map is too large to share live - collaborators may not see some changes'); }
+        return false;
+      }
+      for(const p of pieces) ws.send(JSON.stringify(p));
+      return true;
+    }catch(e){ console.warn('live-session send failed; this edit was not broadcast:', e.message); return false; }
+  }
   function link(){ return location.origin+location.pathname+'#live='+room; }
   function copyLink(){ try{ navigator.clipboard.writeText(link()); }catch(e){ console.warn('clipboard write failed:', e.message); toast('Could not copy - copy the link from the address bar'); } }
 
   function onMessage(data){
-    let m; try{ m=JSON.parse(data); }catch(e){ return; }
+    let m;
+    if(typeof data==='string'){ try{ m=JSON.parse(data); }catch(e){ return; } } else m=data;
+    if(!m || typeof m!=='object') return;
     if(m.from){ const pr=peers.get(m.from); if(pr) pr.lastSeen=Date.now(); }   // liveness
     switch(m.t){
       case 'welcome':
         me={id:m.id, color:m.color};
         peers.clear(); (m.peers||[]).forEach(p=>peers.set(p.id,{color:p.color,name:p.name||'',lastSeen:Date.now()}));
-        if(joiner && m.snapshot) applySnapshot(m.snapshot);
+        if(Number.isInteger(m.snapshotParts) && m.snapshotParts>0){
+          // A large snapshot follows in parts. If they never all arrive, carry on without it.
+          awaitingRoomSnap=true;
+          clearTimeout(snapWaitTimer);
+          snapWaitTimer=setTimeout(()=>{ if(awaitingRoomSnap){ awaitingRoomSnap=false; roomSnapshot(null); } }, 20000);
+        } else roomSnapshot(m.snapshot||null);
         updatePill(); break;
+      case 'part': {
+        const whole=collabAssemble(parts, m, Date.now()); if(whole==null) break;
+        let inner; try{ inner=JSON.parse(whole); }catch(e){ break; }
+        if(!inner || typeof inner!=='object') break;
+        // A peer's parts may only make an op, and the room's only a snapshot:
+        // a peer must not be able to assemble a 'welcome' or a 'snapshot'.
+        if(m.from){ if(inner.t!=='op') break; inner.from=m.from; }
+        else { if(inner.t!=='snapshot') break; delete inner.from; }
+        onMessage(inner); break;
+      }
       case 'ping': break;   // heartbeat only (lastSeen already refreshed above)
       case 'join':  peers.set(m.id,{color:m.color,name:'',lastSeen:Date.now()}); updatePill(); break;
       case 'leave': removeCursor(m.id); peers.delete(m.id); updatePill(); break;
       case 'name':  { const p=peers.get(m.id); if(p){ p.name=m.name; updatePill(); } break; }
       case 'cur':   moveCursor(m.from, m.x, m.y); break;
       case 'op':    applyOps(m.ops); break;
-      case 'snapshot': if(joiner && firstSnap) applySnapshot(m.map); break;
+      // Only the room sends a snapshot (it never relays one), and only as the
+      // parts the welcome announced.
+      case 'snapshot': if(awaitingRoomSnap && !m.from){ awaitingRoomSnap=false; clearTimeout(snapWaitTimer); roomSnapshot(m.map); } break;
     }
+  }
+  // The room's stored snapshot, delivered once per connection.
+  function roomSnapshot(s){
+    if(resync){ resync=false; reconcile(s); return; }
+    if(joiner && s) applySnapshot(s);
+  }
+  // Back after a drop: take what peers did meanwhile, keep what we did, and
+  // send ours on - see collabReconcile.
+  function reconcile(theirs){
+    const base=shadow||snap();
+    let t=null;
+    if(theirs && typeof theirs==='object' && !Array.isArray(theirs)){
+      try{ const s=clone(theirs); sanitizeMapData(s); t=collabSnap(s); }catch(e){ t=null; }   // as untrusted as any peer's snapshot
+    }
+    const { remote, local }=collabReconcile(base, t, snap());
+    if(remote.length || local.length) applyOps(remote.concat(local));   // ours last, so ours win
+    else shadow=snap();
+    if(local.length) send({t:'op', ops:local});
+    send({t:'snapshot', map:snap()});   // the room's copy now holds both sides
   }
 
   function applySnapshot(s){
@@ -18117,6 +18341,7 @@ const Collab = (function(){
       sanitizeMapData(map);              // a peer's snapshot is as untrusted as a share link
       if(s.vars)  map.vars=clone(s.vars);
       if('style' in s) map.style=s.style;
+      for(const k of COLLAB_CONFIG_KEYS){ if(s[k]!=null) map[k]=clone(s[k]); else delete map[k]; }
       shadow=snap();
       if(typeof autoLayout==='function') autoLayout();
       render();
@@ -18139,32 +18364,19 @@ const Collab = (function(){
   // Called from pushHistory() AND after autoLayout(). Coalesced on a short timer
   // so a pushHistory()+autoLayout() burst is diffed ONCE - capturing the final,
   // aligned node positions rather than the pre-layout ones.
-  let opTimer=0;
   function onLocalChange(){
     if(!active||applying||!shadow||!map) return;
     clearTimeout(opTimer); opTimer=setTimeout(flushOps, 60);
   }
   function flushOps(){
-    if(!active||!shadow||!map) return;
-    const cur=snap(), ops=diff(shadow, cur);
-    if(ops.length){
-      send({t:'op', ops}); shadow=cur;
+    // While disconnected, or before the catch-up after a reconnect, the shadow
+    // stays where it was: the edits are still a diff from it, and go out then.
+    if(!active||resync||!shadow||!map) return;
+    const cur=snap(), ops=collabDiff(shadow, cur);
+    if(ops.length && send({t:'op', ops})){
+      shadow=cur;
       clearTimeout(snapTimer); snapTimer=setTimeout(()=>{ if(active) send({t:'snapshot', map:snap()}); }, 1500);
     }
-  }
-  function diff(prev, cur){
-    const ops=[];
-    for(const id in cur.nodes){ const a=prev.nodes[id], b=cur.nodes[id];
-      if(!a || JSON.stringify(a)!==JSON.stringify(b)) ops.push({t:'node', id, n:b}); }
-    for(const id in prev.nodes){ if(!cur.nodes[id]) ops.push({t:'del', id}); }
-    if(prev.title!==cur.title)  ops.push({t:'meta', k:'title',  v:cur.title});
-    if(prev.color!==cur.color)  ops.push({t:'meta', k:'color',  v:cur.color});
-    if(prev.rootId!==cur.rootId)ops.push({t:'meta', k:'rootId', v:cur.rootId});
-    if(JSON.stringify(prev.links||[])!==JSON.stringify(cur.links||[])) ops.push({t:'meta', k:'links', v:cur.links});
-    if(prev.layout!==cur.layout) ops.push({t:'meta', k:'layout', v:cur.layout});
-    if(JSON.stringify(prev.vars||{})!==JSON.stringify(cur.vars||{})) ops.push({t:'meta', k:'vars', v:cur.vars});
-    if(JSON.stringify(prev.style)!==JSON.stringify(cur.style)) ops.push({t:'meta', k:'style', v:cur.style});
-    return ops;
   }
 
   // ---- presence cursors ----
@@ -18191,11 +18403,13 @@ const Collab = (function(){
   }
   function place(p){ if(!p.el||p.x==null) return; p.el.style.transform='translate('+(p.x*view.k+view.x)+'px,'+(p.y*view.k+view.y)+'px)'; }
   function reposition(){ peers.forEach(place); }
-  function loop(){ if(!active) return; reposition(); requestAnimationFrame(loop); }
+  // One animation loop at a time, however often the socket reopens.
+  function loop(){ if(!active){ looping=false; return; } looping=true; reposition(); requestAnimationFrame(loop); }
   function removeCursor(id){ const p=peers.get(id); if(p&&p.el){ p.el.remove(); p.el=null; } }
   function clearCursors(){ peers.forEach(p=>{ if(p.el){ p.el.remove(); p.el=null; } }); if(layer) layer.innerHTML=''; }
   function reapStale(){ const now=Date.now(); let changed=false;
     peers.forEach((pr,id)=>{ if(now-(pr.lastSeen||now) > 18000){ removeCursor(id); peers.delete(id); changed=true; } });
+    collabPruneParts(parts, now, 60000);
     if(changed) updatePill(); }
 
   // Guest forks the live map into their OWN repo. Reuses the shared-view import:
@@ -18205,14 +18419,16 @@ const Collab = (function(){
     if(!map){ return; }
     try{ sessionStorage.setItem('mindspark:pendingImport', JSON.stringify(_shareePayload(map))); }catch(e){}
     stop(false);
-    toast('Opening your copy\u2026');
+    toast('Opening your copy…');
     location.href = location.origin + location.pathname;
   }
 
   // A closing/backgrounded tab closes the socket promptly so peers drop our cursor.
   window.addEventListener('pagehide', ()=>{ try{ if(ws && ws.readyState===1) ws.close(); }catch(e){} });
+  // Back online: retry now rather than at the end of the back-off.
+  window.addEventListener('online', ()=>{ if(room && !ws && retryTimer){ clearTimeout(retryTimer); retryTimer=0; open(); } });
 
-  return { startHost, join, stop, onLocalChange, reposition, isActive:()=>active };
+  return { startHost, join, stop, onLocalChange, reposition, isActive:()=>!!room };
 })();
 
 // autoLayout() repositions nodes without going through pushHistory(), so wrap it

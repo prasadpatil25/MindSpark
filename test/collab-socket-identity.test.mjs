@@ -130,12 +130,15 @@ describe('(b) the client carries the identity on the socket', () => {
     assert.equal(loadWsUrl({ collabBase: () => 'http://localhost:8787', Session: undefined })('r'), 'ws://localhost:8787/api/collab/r');
     assert.equal(loadWsUrl({ collabBase: () => null, Session: { jwt: 'x' } })('r'), null);
   });
-  test('connect() asks for the identity before building the socket URL', () => {
-    const start = APP.indexOf('async function connect(roomId, asHost)');
-    assert.notEqual(start, -1, 'connect() must be async to await the identity');
-    const body = APP.slice(start, APP.indexOf('function stop(', start));
-    const ensure = body.indexOf('await ensureCollabIdentity()'), url = body.indexOf('wsUrl(roomId)');
+  // open() makes every socket, the first and each reconnect - so an identity
+  // that expired during a long session is refreshed before the socket reopens.
+  test('open() asks for the identity before building the socket URL', () => {
+    const start = APP.indexOf('async function open()');
+    assert.notEqual(start, -1, 'open() must be async to await the identity');
+    const body = APP.slice(start, APP.indexOf('function clearTimers(', start));
+    const ensure = body.indexOf('await ensureCollabIdentity()'), url = body.indexOf('wsUrl(r)');
     assert.ok(ensure !== -1 && url !== -1 && ensure < url);
+    assert.match(APP.slice(APP.indexOf('function connect(roomId, asHost)'), start), /return open\(\);/);
   });
 });
 
