@@ -461,3 +461,31 @@ describe('self-hosted server - save conflicts', () => {
     } finally { srv.kill(); await new Promise(r => srv.once('exit', r)); }
   });
 });
+
+// Each save was up to five statements, each committed and synced on its own in
+// rollback-journal mode. The database now runs in WAL mode and a save is one
+// transaction: the map, its revision and its version history land together.
+describe('self-hosted server - storage', () => {
+  test('the database is in WAL mode', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    await json('PUT', '/api/maps/walcheck', { id: 'walcheck', title: 'W', nodes: {} });
+    const db = new DatabaseSync(join(dir, 'test.db'), { readOnly: true });
+    try { assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal'); }
+    finally { db.close(); }
+  });
+  test('a save and a delete each run as one transaction', () => {
+    const src = readFileSync(join(ROOT, 'server.js'), 'utf8');
+    assert.match(src, /const upsert = \(m\) => inTransaction\(/);
+    assert.match(src, /inTransaction\(\(\) => \{ Q\.del\.run\(id\); Q\.vDelAll\.run\(id\); \}\)/);
+    assert.match(src, /db\.exec\('BEGIN IMMEDIATE'\)/);
+  });
+  test('a save still writes the map and its first version together', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    assert.equal((await json('PUT', '/api/maps/txcheck', { id: 'txcheck', title: 'T', nodes: {} })).status, 200);
+    const db = new DatabaseSync(join(dir, 'test.db'), { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM maps WHERE id = ?').get('txcheck').n, 1);
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM map_versions WHERE id = ?').get('txcheck').n, 1);
+    } finally { db.close(); }
+  });
+});

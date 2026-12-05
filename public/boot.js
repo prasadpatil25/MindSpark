@@ -22,3 +22,20 @@ try{
   }
   window.__prePaintScale=_s;
 }catch(e){}
+// The Google Fonts stylesheet (twelve families) is a third-party request in
+// <head>. As an ordinary stylesheet it blocked first paint until it arrived,
+// which on a slow or filtered connection meant a blank page for seconds, and
+// offline until it timed out. index.html loads it as media="print", which the
+// browser fetches without waiting on it; it is switched on here once loaded.
+// display=swap means text shows in the fallback font until then either way.
+try{
+  var _gf=document.getElementById('gfonts');
+  if(_gf){
+    var _on=function(){
+      _gf.media='all';
+      // app.js re-measures nodes in the look's font once it can load.
+      try{ window.dispatchEvent(new Event('ms-fonts-ready')); }catch(e){}
+    };
+    if(_gf.sheet) _on(); else _gf.addEventListener('load', _on);
+  }
+}catch(e){}

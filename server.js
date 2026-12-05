@@ -54,6 +54,12 @@ const PUBLIC =
 // ---- database ------------------------------------------------------------
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 const db = new DatabaseSync(DB_PATH);
+// WAL lets the list and a map be read while a save is being written, and makes
+// each autosave one append to the log instead of a rewrite of the journal, and
+// synchronous=NORMAL is the safe setting under WAL: a power cut can lose the
+// last save, never corrupt the file. busy_timeout covers a second process (a
+// backup script, the sqlite3 shell) briefly holding the lock.
+db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
 db.exec(`
   CREATE TABLE IF NOT EXISTS maps (
     id      TEXT PRIMARY KEY,
@@ -92,7 +98,16 @@ const Q = {
   vDelOld: db.prepare('DELETE FROM map_versions WHERE id = ? AND ts NOT IN (SELECT ts FROM map_versions WHERE id = ? ORDER BY ts DESC LIMIT 50)'),
   vDelAll: db.prepare('DELETE FROM map_versions WHERE id = ?')
 };
-const upsert = (m) => {
+// Run fn() as one transaction. A save is up to five statements (the map, its
+// revision, the newest version, a new version, the prune); outside a
+// transaction each was committed - and synced to disk - on its own, and a
+// failure part way left the map and its history out of step.
+const inTransaction = (fn) => {
+  db.exec('BEGIN IMMEDIATE');
+  try { const r = fn(); db.exec('COMMIT'); return r; }
+  catch (e) { try { db.exec('ROLLBACK'); } catch { /* already rolled back */ } throw e; }
+};
+const upsert = (m) => inTransaction(() => {
   const data = JSON.stringify(m);
   const updated = m.updated || Date.now();
   const r = Q.update.run(m.title || 'Untitled map', m.color || null, data, updated, m.id);
@@ -113,7 +128,7 @@ const upsert = (m) => {
     }
   }
   return rev;
-};
+});
 // The revision named by If-Match ("12", or 12), or null when the request names
 // none - an older client, /api/import, a script - which saves as it always did.
 const ifMatchRev = (req) => {
@@ -513,7 +528,7 @@ const server = http.createServer(async (req, res) => {
         res.setHeader('ETag', '"' + rev + '"');
         return send(res, 200, { ok: true, id, rev });
       }
-      if (req.method === 'DELETE') { Q.del.run(id); Q.vDelAll.run(id); res.writeHead(204); return res.end(); }
+      if (req.method === 'DELETE') { inTransaction(() => { Q.del.run(id); Q.vDelAll.run(id); }); res.writeHead(204); return res.end(); }
     }
 
     // ----- version history -----

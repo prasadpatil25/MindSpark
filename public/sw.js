@@ -25,12 +25,20 @@
  *     SQLite or the user's own GitHub repo; serving a stale copy of it would
  *     be actively harmful, not merely unhelpful.
  *   - Only GET is handled. Anything else falls through to the network.
+ *   - Network-first waits NETWORK_WAIT_MS at most when a cached copy exists. On
+ *     a connection that is up but barely moving, a fetch can hang for a minute
+ *     before it fails, and the app sat on a blank page all that time. After the
+ *     wait the cached copy is served, and the fetch carries on in the
+ *     background to refresh the cache for next time. With nothing cached there
+ *     is nothing better to offer, so it waits for the network as before.
  */
 const CACHE = 'mindspark-shell-v4';   // bumped: v3 held an index.html with inline scripts; v2 had stale CSP, v1 could pin clients to a stale app.js
 // The app's own path prefix ('/' at the root, '/MindSpark/' on GitHub Pages,
 // '/mindspark/' behind a reverse proxy). The API and health probe live under
 // it, and the app resolves them the same way (appUrl() in app.js).
 const BASE = (() => { try { return new URL('./', self.location.href).pathname; } catch { return '/'; } })();
+
+const NETWORK_WAIT_MS = 4000;
 
 const SHELL = [
   './',
@@ -98,10 +106,12 @@ self.addEventListener('fetch', event => {
   if (isHTML || isAppCode || !isImmutable) {
     // Network-first: always prefer a fresh shell, fall back when offline.
     event.respondWith((async () => {
-      try {
-        const res = await fetch(request);
+      const net = fetch(request).then(async res => {
         if (res.ok) (await caches.open(CACHE)).put(request, res.clone());
         return res;
+      });
+      try {
+        return await raceCache(net, request);
       } catch {
         const hit = await caches.match(request);
         if (hit) return hit;
@@ -131,3 +141,18 @@ self.addEventListener('fetch', event => {
     }
   })());
 });
+
+// The network's answer, unless it takes longer than NETWORK_WAIT_MS and the
+// cache holds a copy: then that copy. A failed fetch rejects, as fetch does.
+async function raceCache(net, request) {
+  let timer;
+  const slow = new Promise(resolve => { timer = setTimeout(resolve, NETWORK_WAIT_MS); })
+    .then(() => caches.match(request))
+    .then(hit => hit || net);                 // nothing cached: keep waiting for the network
+  try {
+    return await Promise.race([net, slow]);
+  } finally {
+    clearTimeout(timer);
+    net.catch(() => {});                      // a late failure after the cache answered is not an error
+  }
+}
