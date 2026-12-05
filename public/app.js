@@ -1681,6 +1681,44 @@ function needsMeasureOnReuse(strategy, n){
   return strategy==='treetable' || !(n.w>0) || !(n.h>0);
 }
 
+// ---- Accessibility -----------------------------------------------------------
+// The canvas is a tree of absolutely positioned boxes, which a screen reader
+// saw as a heap of unrelated text. #viewport is now role=tree and every node a
+// treeitem with its level, whether it has hidden or shown children, and
+// whether it is the selected one. Keyboard focus stays where the app keeps it
+// (shortcuts are read at document level), so each change of selection is also
+// read out through a polite status region.
+function nodeAria(el, id, n, hasKids, depth){
+  el.setAttribute('role','treeitem');
+  el.setAttribute('aria-level', String((depth|0)+1));
+  el.setAttribute('aria-selected', id===sel ? 'true' : 'false');
+  if(hasKids) el.setAttribute('aria-expanded', n.collapsed ? 'false' : 'true');
+  else el.removeAttribute('aria-expanded');
+}
+function a11yStatus(){
+  let s=document.getElementById('a11yStatus');
+  if(!s){
+    s=document.createElement('div'); s.id='a11yStatus'; s.className='sr-only';
+    s.setAttribute('role','status'); s.setAttribute('aria-live','polite');
+    document.body.appendChild(s);
+  }
+  return s;
+}
+// "Budget, level 2, 3 children, collapsed" - what a sighted user reads off the
+// canvas at a glance.
+function selectionAnnouncement(id){
+  if(!map || !id || !map.nodes[id]) return '';
+  const n=map.nodes[id];
+  let level=1; for(let p=n.parent, guard=0; p && map.nodes[p] && guard<1000; p=map.nodes[p].parent, guard++) level++;
+  const kids=childrenOf(id).length;
+  return (nodeTextPlain(n.text||'')||'Untitled')+', level '+level
+    + (kids ? ', '+kids+(kids===1?' child':' children')+(n.collapsed?', collapsed':'') : '');
+}
+function announceSelection(id){
+  const t=selectionAnnouncement(id);
+  if(t) a11yStatus().textContent=t;
+}
+
 function render(){
   // The Build Prompt panel is bound to one map. Switching maps (or closing the
   // map) leaves it showing the previous map's branch, and select() cannot catch
@@ -1806,6 +1844,7 @@ function render(){
       // a re-measure.
       _old.style.left=n.x+'px'; _old.style.top=n.y+'px';
       _old.classList.toggle('sel', id===sel);
+      _old.setAttribute('aria-selected', id===sel ? 'true' : 'false');
       if(_orgVars) _orgVars(_old, id);
       if(!_inOrder && !_old.classList.contains('editing')) viewport.appendChild(_old);
       // A tree table always re-measures: its cell width/height is derived from
@@ -1821,6 +1860,7 @@ function render(){
     const el=document.createElement('div');
     el.className='node'+(id===map.rootId?' root':'')+(id===sel?' sel':'')+(hasKids&&n.collapsed?' collapsed':'')+(n.side==='left'?' left':'');
     el.dataset.id=id;
+    nodeAria(el, id, n, hasKids, zd[id]);
     if(zd[id] && mapStyle!=='terminal') el.setAttribute('data-depth', zd[id]);   // zebra parity for uncoloured nodes (terminal has no card bg)
     el.style.left=n.x+'px'; el.style.top=n.y+'px';
     if(_tiltAmp){
@@ -5337,12 +5377,14 @@ function deleteNode(id){
 function select(id,edit){
   // Toggle .sel class on existing elements rather than re-rendering - so the
   // DOM element identity is preserved across clicks (required for dblclick).
-  document.querySelectorAll('.node.sel').forEach(n=>n.classList.remove('sel'));
+  document.querySelectorAll('.node.sel').forEach(n=>{ n.classList.remove('sel'); n.setAttribute('aria-selected','false'); });
+  const changed = sel!==id;
   sel=id;
   if(id){
     const el=document.querySelector(`.node[data-id="${id}"]`);
-    if(el) el.classList.add('sel');
+    if(el){ el.classList.add('sel'); el.setAttribute('aria-selected','true'); }
   }
+  if(changed) announceSelection(id);
   positionNodeBar();
   updateBreadcrumb();
   if(mdMode && !_mdSelSync && id) mdHighlightNode(id);   // node click -> highlight its Markdown line
@@ -9247,7 +9289,41 @@ const LLM_BUILTIN = [
   { id:'openrouter', label:'OpenRouter (free models)', shape:'openai',    url:'https://openrouter.ai/api/v1/chat/completions', defaultModel:'google/gemma-3-27b-it:free',
     extraHeaders:()=>({'HTTP-Referer':location.origin,'X-Title':'MindSpark'}) },
   { id:'groq',       label:'Groq (fast, free)',        shape:'openai',    url:'https://api.groq.com/openai/v1/chat/completions', defaultModel:'llama-3.3-70b-versatile' },
+  // Chrome's own model (Gemini Nano), run on this device through the Prompt
+  // API: no key, no account, and the branch never leaves the machine. Listed
+  // only in a browser that has the API (desktop Chrome 148+).
+  { id:'chrome',     label:'Chrome built-in (on this device)', shape:'chrome', url:'', defaultModel:'gemini-nano', needsKey:false, onDevice:true,
+    available:()=>typeof LanguageModel!=='undefined', run:(prompt, onStatus)=>runChromeBuiltin(prompt, onStatus) },
 ];
+// The languages Chrome's on-device model takes and answers in. The page's own
+// language is asked for when it is one of them, English otherwise.
+const CHROME_LM_LANGS = ['en','es','ja','de','fr'];
+function chromeLmOptions(){
+  const nav=String((typeof navigator!=='undefined' && navigator.language) || 'en').slice(0,2).toLowerCase();
+  const lang=CHROME_LM_LANGS.includes(nav) ? nav : 'en';
+  return { expectedInputs:[{type:'text', languages:[lang]}], expectedOutputs:[{type:'text', languages:[lang]}] };
+}
+// One prompt through the Prompt API. The model is downloaded by Chrome the
+// first time a site asks for it (a few GB, once per browser), which needs the
+// click that started this; onStatus keeps the panel saying what is happening.
+async function runChromeBuiltin(prompt, onStatus){
+  if(typeof LanguageModel==='undefined') throw new Error('This browser has no built-in model. It needs desktop Chrome 148 or later.');
+  const opts=chromeLmOptions();
+  const avail=await LanguageModel.availability(opts);
+  if(avail==='unavailable') throw new Error('Chrome’s built-in model cannot run on this device. It needs Windows, macOS, Linux or a Chromebook Plus, about 22 GB of free disk space, and a GPU with more than 4 GB of memory or 16 GB of RAM, and it can be switched off by Chrome settings or your organization. Pick another provider meanwhile.');
+  if(avail!=='available') onStatus('Chrome is downloading its on-device model. This happens once and can take a few minutes…');
+  const session=await LanguageModel.create({ ...opts, monitor(m){
+    m.addEventListener('downloadprogress', e=>onStatus('Downloading Chrome’s on-device model… '+Math.round((e.loaded||0)*100)+'%'));
+  } });
+  try{
+    onStatus('Running on this device…');
+    return String(await session.prompt(prompt) || '').trim();
+  }catch(e){
+    if(e && e.name==='QuotaExceededError') throw new Error('This branch is too long for the on-device model. Run it on a smaller branch, or pick another provider.');
+    if(e && e.name==='NotSupportedError') throw new Error('The on-device model does not support this request (it reads and writes English, Spanish, Japanese, German and French).');
+    throw e;
+  }finally{ session.destroy(); }
+}
 const LLM_PROVIDERS_KEY = 'mindspark:llm:providers';
 const LLM_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 // Where a custom provider may live: https anywhere; plain http only where a
@@ -9272,7 +9348,7 @@ function validateLlmProviders(raw){
     const id=String(r.id||'').trim().toLowerCase();
     if(!LLM_ID_RE.test(id) || seen.has(id)) continue;
     const url=String(r.url||'').trim(); if(!llmUrlOk(url)) continue;
-    const shape=LLM_SHAPES[r.shape] ? r.shape : 'openai';
+    const shape=(r.shape==='anthropic') ? 'anthropic' : 'openai';   // the two HTTP wire shapes; 'chrome' is built in only
     const label=(String(r.label||'').trim().slice(0,40)) || id;
     const defaultModel=String(r.defaultModel||'').trim().slice(0,80);
     out.push({ id, label, url, shape, defaultModel, needsKey: r.needsKey!==false });
@@ -9291,6 +9367,8 @@ function saveLlmProviders(list){
 function llmProviders(){
   const out={};
   for(const p of LLM_BUILTIN.concat(loadLlmProviders())){
+    if(p.available && !p.available()) continue;        // e.g. the on-device model outside Chrome
+    if(p.run){ out[p.id]={ ...p, needsKey:false, custom:false }; continue; }
     const sh=LLM_SHAPES[p.shape];
     out[p.id]={ ...p, needsKey: p.needsKey!==false, custom: !LLM_BUILTIN.some(b=>b.id===p.id),
       headers:(key)=>({ ...sh.headers(key), ...(p.extraHeaders ? p.extraHeaders() : {}) }),
@@ -9522,7 +9600,13 @@ function showBuildPrompt(nodeId){
   const provSel=$$('.bp-provider'), modelIn=$$('.bp-model'), keyIn=$$('.bp-key');
   // A provider that needs no key (a local server) says so in the box instead
   // of asking for one; the field stays editable for servers that want one anyway.
-  const keyHint=()=>{ const cfg=llmProviders()[provSel.value]; keyIn.placeholder=(cfg && !cfg.needsKey) ? 'No key needed for this provider (optional)' : 'API key (stored only in this browser)'; };
+  const keyHint=()=>{ const cfg=llmProviders()[provSel.value]; keyIn.placeholder=(cfg && !cfg.needsKey) ? 'No key needed for this provider (optional)' : 'API key (stored only in this browser)';
+    // The on-device model has no key to store or forget, and only one model.
+    const local=!!(cfg && cfg.onDevice);
+    keyIn.hidden=local; $$('.bp-forget').hidden=local; modelIn.readOnly=local;
+    const w=$$('.bp-run .bp-warn'); if(w) w.textContent = local
+      ? 'Runs on this device with Chrome’s built-in model. Nothing is sent anywhere; the first run downloads the model.'
+      : "⚠ Your key is stored in this browser's localStorage and sent directly to the provider. Use a scoped key; don't use this on a shared machine."; };
   provSel.onchange=()=>{ const pv=provSel.value;
     modelIn.value=llmModelFor(pv);
     keyIn.value=localStorage.getItem('mindspark:llm:key:'+pv)||''; keyHint(); };
@@ -9559,17 +9643,22 @@ function showBuildPrompt(nodeId){
     const res=$$('.bp-result'); res.style.display='block'; res.textContent='Running…';
     const send=$$('.bp-send'); send.disabled=true;
     try{
-      const r=await fetch(cfg.url,{method:'POST',headers:cfg.headers(key),body:cfg.body(mdl,full)});
-      if(!r.ok){ const t=await r.text(); throw new Error('HTTP '+r.status+' - '+t.slice(0,200)); }
-      const data=await r.json();
+      let data=null, text;
+      if(cfg.run){                                   // on-device: no request, no key
+        text=await cfg.run(full, msg=>{ res.textContent=msg; });
+      } else {
+        const r=await fetch(cfg.url,{method:'POST',headers:cfg.headers(key),body:cfg.body(mdl,full)});
+        if(!r.ok){ const t=await r.text(); throw new Error('HTTP '+r.status+' - '+t.slice(0,200)); }
+        data=await r.json();
+        text=cfg.extract(data);
+      }
       res.innerHTML='';
-      const refusal=cfg.refused ? cfg.refused(data) : null;
-      const text=cfg.extract(data);
+      const refusal=(data && cfg.refused) ? cfg.refused(data) : null;
       if(refusal && !text){ res.appendChild(llmRefusalNote(refusal)); toast('The model declined this request'); return; }
       if(refusal) res.appendChild(llmRefusalNote(refusal));
       const answer=text||'(empty response)';
       const pre=document.createElement('div'); pre.className='bp-answer'; pre.textContent=answer;
-      if(cfg.truncated && cfg.truncated(data)){
+      if(data && cfg.truncated && cfg.truncated(data)){
         const cut=document.createElement('div'); cut.className='bp-warn';
         cut.textContent='\u26A0 The answer hit the '+LLM_MAX_TOKENS+'-token output limit and was cut off. Ask for a shorter answer, or run it on a smaller branch.';
         res.appendChild(cut);
@@ -15351,18 +15440,71 @@ function ensureOutlinePane(){
       const li=tw.closest('.ol-node');
       const id=li.dataset.id;
       if(_olCollapsed.has(id)) _olCollapsed.delete(id); else _olCollapsed.add(id);
-      li.classList.toggle('collapsed', _olCollapsed.has(id));
+      olSetFolded(li, _olCollapsed.has(id));
       return;
     }
     const row=e.target.closest('.ol-row');
     if(row){
-      const id=row.closest('.ol-node').dataset.id;
-      select(id,false); centreOn(id);
+      const li=row.closest('.ol-node'), id=li.dataset.id;
+      select(id,false); centreOn(id); olMarkSelected(pane, li);
     }
   });
+  pane.addEventListener('keydown', olKeydown);
   const app=document.querySelector('.app');
   app.insertBefore(pane, app.querySelector('.stage'));
   return pane;
+}
+// The row for the node just selected from the outline: highlighted, announced
+// as selected, and the one Tab returns to. render() would get there too, but
+// selecting does not re-render.
+function olMarkSelected(pane, li){
+  pane.querySelectorAll('.ol-node.sel').forEach(r=>{ r.classList.remove('sel'); r.setAttribute('aria-selected','false'); });
+  pane.querySelectorAll('.ol-node[tabindex="0"]').forEach(r=>{ r.tabIndex=-1; });
+  li.classList.add('sel'); li.setAttribute('aria-selected','true'); li.tabIndex=0;
+}
+function olSetFolded(li, folded){
+  li.classList.toggle('collapsed', folded);
+  if(li.hasAttribute('aria-expanded')) li.setAttribute('aria-expanded', folded ? 'false' : 'true');
+}
+// Rows a user can reach with the arrow keys: every treeitem not inside a
+// folded branch, in document order.
+function olVisibleRows(pane){
+  return [...pane.querySelectorAll('.ol-node')].filter(li=>{
+    for(let p=li.parentElement && li.parentElement.closest('.ol-node'); p; p=p.parentElement && p.parentElement.closest('.ol-node'))
+      if(p.classList.contains('collapsed')) return false;
+    return true;
+  });
+}
+// The keys of the WAI-ARIA tree pattern. Moving selects the node on the canvas
+// too, as a click on the row does, so the outline can drive the map.
+function olKeydown(e){
+  const li=e.target.closest && e.target.closest('.ol-node');
+  if(!li || e.target!==li || e.altKey || e.ctrlKey || e.metaKey) return;
+  const pane=e.currentTarget, rows=olVisibleRows(pane), i=rows.indexOf(li);
+  const kidsUl=li.querySelector(':scope > .ol-sub');
+  const go=to=>{
+    if(!to) return;
+    select(to.dataset.id,false); centreOn(to.dataset.id);
+    olMarkSelected(pane, to); to.focus();
+  };
+  let handled=true;
+  switch(e.key){
+    case 'ArrowDown': go(rows[i+1]); break;
+    case 'ArrowUp':   go(rows[i-1]); break;
+    case 'Home':      go(rows[0]); break;
+    case 'End':       go(rows[rows.length-1]); break;
+    case 'ArrowRight':
+      if(kidsUl && li.classList.contains('collapsed')){ _olCollapsed.delete(li.dataset.id); olSetFolded(li, false); }
+      else if(kidsUl) go(kidsUl.querySelector('.ol-node'));
+      break;
+    case 'ArrowLeft':
+      if(kidsUl && !li.classList.contains('collapsed')){ _olCollapsed.add(li.dataset.id); olSetFolded(li, true); }
+      else go(li.parentElement.closest('.ol-node'));
+      break;
+    case 'Enter': case ' ': select(li.dataset.id,false); centreOn(li.dataset.id); olMarkSelected(pane, li); break;
+    default: handled=false;
+  }
+  if(handled){ e.preventDefault(); e.stopPropagation(); }
 }
 function renderOutline(){
   const pane=document.getElementById('outlinePane');
@@ -15378,7 +15520,7 @@ function renderOutline(){
     const hidden=hiddenSet();
     const buf=[];
     const walk=(ids, sub)=>{
-      buf.push(sub?'<ul class="ol-sub">':'<ul class="ol-tree">');
+      buf.push(sub?'<ul class="ol-sub" role="group">':'<ul class="ol-tree" role="tree" aria-label="Outline">');
       for(const id of ids){
         if(hidden.has(id)) continue;
         const n=map.nodes[id];
@@ -15388,8 +15530,12 @@ function renderOutline(){
         // Shape is ids and child counts only. Labels and the outline's own
         // twist folds are patched in place, so neither counts as a rebuild.
         shapeBuf.push(id, kids.length);
-        buf.push(`<li class="ol-node${id===sel?' sel':''}${_olCollapsed.has(id)?' collapsed':''}" data-id="${id}">`);
-        buf.push(`<div class="ol-row"><span class="ol-twist${kids.length?'':' ol-leaf'}">▾</span>`);
+        // A tree with roving focus: the selected row (or the root, when the
+        // selection is elsewhere) is the one Tab lands on.
+        const focusable = id===sel || (!map.nodes[sel] && id===map.rootId);
+        const exp = kids.length ? ` aria-expanded="${_olCollapsed.has(id)?'false':'true'}"` : '';
+        buf.push(`<li class="ol-node${id===sel?' sel':''}${_olCollapsed.has(id)?' collapsed':''}" data-id="${escapeHtml(id)}" role="treeitem" aria-selected="${id===sel?'true':'false'}"${exp} tabindex="${focusable?0:-1}">`);
+        buf.push(`<div class="ol-row"><span class="ol-twist${kids.length?'':' ol-leaf'}" aria-hidden="true">▾</span>`);
         buf.push(`<span class="ol-label">${escapeHtml(label)}</span></div>`);
         if(kids.length) walk(kids, true);
         buf.push('</li>');
@@ -15428,11 +15574,12 @@ function renderOutline(){
     const li=liById.get(id);
     if(!li) continue;
     const want=_olCollapsed.has(id);
-    if(li.classList.contains('collapsed')!==want) li.classList.toggle('collapsed', want);
+    if(li.classList.contains('collapsed')!==want) olSetFolded(li, want);
   }
   if(sel!==_olSel){
-    bodyEl.querySelectorAll('.ol-node.sel').forEach(li=>li.classList.remove('sel'));
-    const cur=liById.get(sel); if(cur) cur.classList.add('sel');
+    bodyEl.querySelectorAll('.ol-node.sel').forEach(li=>{ li.classList.remove('sel'); li.setAttribute('aria-selected','false'); li.tabIndex=-1; });
+    const cur=liById.get(sel) || liById.get(map && map.rootId);
+    if(cur){ if(cur.dataset.id===sel){ cur.classList.add('sel'); cur.setAttribute('aria-selected','true'); } cur.tabIndex=0; }
   }
   _olPrev=html; _olLabels=labels; _olSel=sel;
 }
