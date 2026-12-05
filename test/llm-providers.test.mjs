@@ -51,11 +51,49 @@ describe('wire shapes', () => {
     assert.equal(s.truncated({ stop_reason: 'max_tokens' }), true);
     assert.equal(s.truncated({ stop_reason: 'end_turn' }), false);
   });
+
+  // Current Claude models always think, and the thinking counts against
+  // max_tokens: 4096 cut long answers short. A reply can open with thinking
+  // blocks, whose text is not part of the answer.
+  test('anthropic: room for thinking, and thinking blocks are not the answer', () => {
+    assert.ok(LLM_MAX_TOKENS >= 16000);
+    assert.equal(LLM_SHAPES.anthropic.extract({ content: [{ type: 'thinking', thinking: '' }, { type: 'text', text: 'answer' }] }), 'answer');
+  });
+});
+
+describe('a declined request is reported, not shown as an empty answer', () => {
+  test('anthropic: stop_reason refusal, with the category and explanation when given', () => {
+    const s = LLM_SHAPES.anthropic;
+    assert.deepEqual(s.refused({ stop_reason: 'refusal', stop_details: { category: 'cyber', explanation: 'Not able to help.' }, content: [] }),
+      { reason: 'Not able to help.', category: 'cyber' });
+    assert.deepEqual(s.refused({ stop_reason: 'refusal', content: [] }), { reason: '', category: '' });
+    assert.equal(s.refused({ stop_reason: 'end_turn' }), null);
+    assert.equal(s.refused({ stop_reason: 'max_tokens' }), null);
+  });
+  test('openai: the message refusal text, or a content filter', () => {
+    const s = LLM_SHAPES.openai;
+    assert.deepEqual(s.refused({ choices: [{ finish_reason: 'stop', message: { content: null, refusal: "I can't help with that." } }] }), { reason: "I can't help with that." });
+    assert.deepEqual(s.refused({ choices: [{ finish_reason: 'content_filter', message: { content: '' } }] }), { reason: '' });
+    assert.equal(s.refused({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }), null);
+    assert.equal(s.refused({}), null);
+  });
+  test('every provider, built-in or custom, carries the check', () => {
+    const { llmProviders, saveLlmProviders } = harness();
+    saveLlmProviders([{ id: 'local', url: 'http://localhost:11434/v1/chat/completions', shape: 'openai' }]);
+    for (const p of Object.values(llmProviders())) assert.equal(typeof p.refused, 'function', p.id);
+  });
+  test('the panel note names the category and says to rephrase', () => {
+    const doc = { createElement: () => ({ className: '', textContent: '' }) };
+    const { llmRefusalNote } = loadFns(['llmRefusalNote'], { document: doc });
+    const el = llmRefusalNote({ reason: '', category: 'bio' });
+    assert.match(el.textContent, /declined this request \(category: bio\)\./);
+    assert.match(el.textContent, /Rephrase/);
+  });
 });
 
 describe('built-in providers', () => {
   test('the Anthropic default is a current model id, without a date suffix', () => {
-    assert.equal(LLM_BUILTIN.find(p => p.id === 'anthropic').defaultModel, 'claude-opus-5');
+    assert.equal(LLM_BUILTIN.find(p => p.id === 'anthropic').defaultModel, 'claude-opus-5-5');
   });
 
   test('every built-in names a known shape and an https URL', () => {
@@ -143,12 +181,12 @@ describe('llmModelFor - remembered model with retirement', () => {
 
   test('a remembered retired Anthropic model falls back to the default instead of being sent', () => {
     for (const old of ['claude-3-5-sonnet-latest', 'claude-3-7-sonnet-20250219', 'claude-3-haiku-20240307', 'claude-2.1', 'claude-instant-1.2']) {
-      assert.equal(harness({ 'mindspark:llm:model:anthropic': old }).llmModelFor('anthropic'), 'claude-opus-5', old);
+      assert.equal(harness({ 'mindspark:llm:model:anthropic': old }).llmModelFor('anthropic'), 'claude-opus-5-5', old);
     }
   });
 
   test('nothing remembered, or an unknown provider, gives the default or nothing', () => {
-    assert.equal(harness({}).llmModelFor('anthropic'), 'claude-opus-5');
+    assert.equal(harness({}).llmModelFor('anthropic'), 'claude-opus-5-5');
     assert.equal(harness({}).llmModelFor('groq'), LLM_BUILTIN.find(p => p.id === 'groq').defaultModel);
     assert.equal(harness({}).llmModelFor('nope'), '');
   });

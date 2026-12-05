@@ -6,7 +6,7 @@
 // real pushHistory() / restore() / undo() / redo(), driven with a fake map.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { extractFunction } from './helpers/load-app-fns.mjs';
+import { extractFunction, extractConst } from './helpers/load-app-fns.mjs';
 
 function harness() {
   const calls = [];
@@ -16,6 +16,11 @@ function harness() {
   const api = new Function('$', 'autoLayout', 'updateUndo',
     `let map = arguments[3]; let history = [], hpos = -1;
      const scheduleSave = () => {}, mdMode = false, _mdSyncing = false, syncTextFromMap = () => {};
+     const HIST_IMG_MIN = ${extractConst('HIST_IMG_MIN')};
+     const histImages = { byKey:new Map(), byUrl:new Map(), next:1, chars:0, keptChars:0, pushes:0 };
+     ${extractFunction('histPackNodes')}
+     ${extractFunction('histUnpackNodes')}
+     ${extractFunction('histPruneImages')}
      ${extractFunction('historySnapshot')}
      ${extractFunction('pushHistory')}
      ${extractFunction('restore')}

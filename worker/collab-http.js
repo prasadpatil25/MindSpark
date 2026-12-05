@@ -60,6 +60,16 @@ async function recordVisitor(storage, ident, acl){
   await storage.put('visitors', v);
 }
 
+// Every write to the snapshot bumps snapRev. A shared map's viewers poll it:
+// GET ?since=<rev> answers 204 with no body while it is unchanged, so an idle
+// poll neither reads the map from storage nor sends it down again.
+async function bumpRev(storage){
+  const rev = ((await storage.get('snapRev')) | 0) + 1;
+  await storage.put('snapRev', rev);
+  return rev;
+}
+const revHeader = rev => ({ 'X-Map-Rev': String(rev) });
+
 export async function handleCollabHttp(storage, env, request){
   const url = new URL(request.url);
   const after = (url.pathname.split('/api/collab/')[1] || '');
@@ -109,8 +119,11 @@ export async function handleCollabHttp(storage, env, request){
     const { d, ident, acl } = await authz(storage, env, request, 'read', false);
     if(!d.ok) return { status: d.status, body: { error: d.status === 401 ? 'sign in required' : 'no access' } };
     await recordVisitor(storage, ident, acl);
+    const rev = (await storage.get('snapRev')) | 0;
+    const since = url.searchParams.get('since');
+    if(since !== null && since !== '' && Number(since) === rev) return { status: 204, body: null, headers: revHeader(rev) };
     const snap = await storage.get('snapshot');
-    return snap ? { status: 200, body: snap } : { status: 404, body: { error: 'not found' } };
+    return snap ? { status: 200, body: snap, headers: revHeader(rev) } : { status: 404, body: { error: 'not found' } };
   }
   if(method === 'PUT'){
     let m; try{ m = await request.json(); }catch(e){ return { status: 400, body: { error: 'bad json' } }; }
@@ -120,7 +133,8 @@ export async function handleCollabHttp(storage, env, request){
     const aclAfter = await applyClaims(storage, d, ident, acl, editToken, request);
     await recordVisitor(storage, ident, aclAfter || acl);
     await storage.put('snapshot', m);
-    return { status: 200, body: { ok: true } };
+    const rev = await bumpRev(storage);
+    return { status: 200, body: { ok: true }, headers: revHeader(rev) };
   }
   if(method === 'PATCH'){
     const { d, ident, acl, editToken } = await authz(storage, env, request, 'write', false);  // PATCH never claims
@@ -132,7 +146,8 @@ export async function handleCollabHttp(storage, env, request){
     let snap = await storage.get('snapshot') || { nodes: {} };
     snap = applyOps(snap, ops);
     await storage.put('snapshot', snap);
-    return { status: 200, body: { ok: true, map: snap } };
+    const rev = await bumpRev(storage);
+    return { status: 200, body: { ok: true, map: snap }, headers: revHeader(rev) };
   }
   return { status: 405, body: { error: 'method not allowed' } };
 }
@@ -193,6 +208,7 @@ async function deleteParts(storage, id, n){
 async function commitSnapshot(storage, value){
   const old = await storage.get('snapshot');
   await storage.put('snapshot', value);
+  await bumpRev(storage);
   if (old && old.__parts && !(value.__parts && value.id === old.id)) await deleteParts(storage, old.id, old.__parts);
 }
 // A whole snapshot in one message. A value shaped like the parts record would

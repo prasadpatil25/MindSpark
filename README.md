@@ -175,6 +175,12 @@ All optional, set as environment variables:
 PORT=8080 DB_PATH=/var/lib/mindspark/db.sqlite node server.js
 ```
 
+The database runs in SQLite's WAL mode, so recent saves can sit in the
+`-wal` file next to it until SQLite checkpoints them. To back it up while the
+server runs, use `sqlite3 data/mindspark.db ".backup backup.db"` instead of
+copying the file alone. With the server stopped, copying the `.db` file is
+enough.
+
 > **There are no user accounts.** Without `ACCESS_TOKEN`, anyone who can reach
 > the port can read and change every map - which is why the server listens on
 > `127.0.0.1` unless you set `HOST`. Writes from other websites are always

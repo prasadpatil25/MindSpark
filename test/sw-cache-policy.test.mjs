@@ -18,11 +18,11 @@ const SW = join(dirname(fileURLToPath(import.meta.url)), '..', 'public', 'sw.js'
 const ORIGIN = 'https://mindspark.test';
 
 /** Evaluate sw.js against stub globals and hand back its listeners. */
-function loadWorker(location = { origin: ORIGIN }) {
+function loadWorker(location = { origin: ORIGIN }, { fetch: netFetch, setTimeout: st = setTimeout } = {}) {
   const listeners = {};
   const cacheStore = new Map();
   const sandbox = {
-    URL, Response, console,
+    URL, Response, console, setTimeout: st, clearTimeout,
     self: {
       addEventListener: (type, fn) => { listeners[type] = fn; },
       location,
@@ -35,7 +35,7 @@ function loadWorker(location = { origin: ORIGIN }) {
       keys: async () => [],
       delete: async () => true,
     },
-    fetch: async () => new Response('NETWORK', { status: 200 }),
+    fetch: netFetch || (async () => new Response('NETWORK', { status: 200 })),
   };
   const keyOf = (req) => (typeof req === 'string' ? new URL(req, ORIGIN).href : req.url);
   vm.createContext(sandbox);
@@ -184,7 +184,7 @@ function loadWorkerOffline() {
   const cacheStore = new Map();
   const keyOf = (req) => (typeof req === 'string' ? new URL(req, ORIGIN).href : req.url);
   const sandbox = {
-    URL, Response, console,
+    URL, Response, console, setTimeout, clearTimeout,
     self: {
       addEventListener: (type, fn) => { listeners[type] = fn; },
       location: { origin: ORIGIN },
@@ -203,3 +203,38 @@ function loadWorkerOffline() {
   vm.runInContext(readFileSync(SW, 'utf8'), sandbox);
   return { listeners, cacheStore };
 }
+
+// Network-first used to wait for the network however long it took. On a
+// connection that is up but barely moving, a fetch can hang for a minute
+// before failing, and the app sat on a blank page. Now a cached copy is served
+// after NETWORK_WAIT_MS, and with nothing cached the network is still awaited.
+describe('a slow network does not hold the page hostage', () => {
+  const never = () => new Promise(() => {});
+  const now = fn => { setImmediate(fn); return 1; };      // the wait runs out at once
+  async function ask(path, { cached, fetch, timers = now }) {
+    const { listeners, cacheStore } = loadWorker(undefined, { fetch, setTimeout: timers });
+    const url = new URL(path, ORIGIN).href;
+    if (cached) cacheStore.set(url, new Response('CACHED', { status: 200 }));
+    let responded = null;
+    listeners.fetch({ request: { method: 'GET', url, mode: 'cors', headers: { get: () => null }, clone() { return this; } },
+      respondWith: p => { responded = p; } });
+    return (await responded).text();
+  }
+  test('a hanging fetch gives way to the cached copy', async () => {
+    assert.equal(await ask('/app.js', { cached: true, fetch: never }), 'CACHED');
+  });
+  test('with nothing cached, the network is still awaited', async () => {
+    const late = () => new Promise(r => setTimeout(() => r(new Response('NETWORK', { status: 200 })), 20));
+    assert.equal(await ask('/app.js', { cached: false, fetch: late }), 'NETWORK');
+  });
+  test('a network that answers in time still wins over the cache', async () => {
+    assert.equal(await ask('/app.js', { cached: true, fetch: async () => new Response('NETWORK', { status: 200 }), timers: () => 1 }), 'NETWORK');
+  });
+  test('a failed fetch still falls back to the cache at once', async () => {
+    assert.equal(await ask('/app.js', { cached: true, fetch: async () => { throw new TypeError('offline'); }, timers: () => 1 }), 'CACHED');
+  });
+  test('the wait is a few seconds, not the browser\'s own timeout', () => {
+    const m = /const NETWORK_WAIT_MS = (\d+);/.exec(readFileSync(SW, 'utf8'));
+    assert.ok(m && +m[1] >= 2000 && +m[1] <= 8000, m && m[1]);
+  });
+});

@@ -15,7 +15,7 @@ function fakeStorage() {
     get: async k => (m.has(k) ? structuredClone(m.get(k)) : undefined),
     put: async (k, v) => { m.set(k, structuredClone(v)); },
     delete: async k => m.delete(k),
-    keys: () => [...m.keys()].sort(),
+    keys: () => [...m.keys()].filter(k => k !== 'snapRev').sort(),   // the revision counter is tested in shared-map-poll
   };
 }
 const part = (id, i, n, d) => ({ t: 'part', k: 'snapshot', id, i, n, d });

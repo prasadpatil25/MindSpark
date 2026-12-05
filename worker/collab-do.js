@@ -46,11 +46,14 @@ export class CollabRoom extends DurableObject {
     const origin = (this.env && this.env.ALLOWED_ORIGIN) || '*';
     const cors = { 'Access-Control-Allow-Origin': origin,
                    'Access-Control-Allow-Methods': 'GET, PUT, PATCH, POST, DELETE, OPTIONS',
-                   'Access-Control-Allow-Headers': 'Content-Type, X-Edit-Token, Authorization' };
+                   'Access-Control-Allow-Headers': 'Content-Type, X-Edit-Token, Authorization',
+                   'Access-Control-Expose-Headers': 'X-Map-Rev' };
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
     let res; try{ res = await handleCollabHttp(this.ctx.storage, this.env, request); }
     catch(e){ res = { status: 500, body: { error: 'server error' } }; }
-    return new Response(JSON.stringify(res.body), { status: res.status, headers: { ...cors, 'Content-Type': 'application/json' } });
+    const headers = { ...cors, ...(res.headers || {}) };
+    if (res.body == null) return new Response(null, { status: res.status, headers });   // 204: unchanged since the caller's rev
+    return new Response(JSON.stringify(res.body), { status: res.status, headers: { ...headers, 'Content-Type': 'application/json' } });
   }
 
   async webSocketMessage(ws, message){

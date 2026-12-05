@@ -490,6 +490,8 @@ const DEFAULT_REPO = 'mindspark-maps';
 // autosave refreshes it (it only orders the sidebar on other devices).
 const INDEX_STAMP_MS = 10*60*1000;
 
+const BACKUP_KEEP = 20;     // local map backups kept besides unsynced ones (CloudStore._putBackup)
+function isQuotaError(e){ return !!(e && (e.name==='QuotaExceededError' || e.name==='NS_ERROR_DOM_QUOTA_REACHED' || e.code===22 || e.code===1014)); }
 const CloudStore = {
   token:null, user:null, repo:DEFAULT_REPO,
   // Namespace of the target project; null means the signed-in account. Set
@@ -610,11 +612,13 @@ const CloudStore = {
   _setItemSafe(key, value){
     try{ localStorage.setItem(key, value); return true; }
     catch(e){
-      if(!(e && (e.name==='QuotaExceededError' || e.code===22 || e.code===1014))) return false;
+      if(!isQuotaError(e)) return false;
+      // Every backup that is only a cache goes; one holding an edit the forge
+      // has not got yet stays.
       try{
-        const stale=[];
-        for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(k && k.startsWith('mindspark:backup:')) stale.push(k); }
-        stale.forEach(k=>{ try{ localStorage.removeItem(k); }catch(_){} });
+        const meta=this._backupMeta();
+        for(const id of this._evictableBackups(meta, null)){ try{ localStorage.removeItem('mindspark:backup:'+id); }catch(_){} delete meta[id]; }
+        this._saveBackupMeta(meta);
       }catch(_){}
       try{ localStorage.setItem(key, value); return true; }
       catch(e2){ return false; }
@@ -1007,7 +1011,7 @@ const CloudStore = {
       if(r.status===404){
         // Deleted (tombstoned) elsewhere: the local backup must not bring it back -
         // opening it and making any edit re-created the file.
-        if(this.deleted.includes(id)){ try{ localStorage.removeItem('mindspark:backup:'+id); }catch(e){} return null; }
+        if(this.deleted.includes(id)){ this._dropBackup(id); return null; }
         const b=this._localBackup(id); if(b) return b; return null;
       }
       if(!r.ok) throw new Error('Could not load map (HTTP '+r.status+')');
@@ -1018,7 +1022,7 @@ const CloudStore = {
       // supplies somewhere else to read it from when it hasn't.
       const json = this.forge.isInlined(data) ? this._decode(data.content) : await this._readLargeBlob(data);
       const parsed=JSON.parse(json);
-      try{ localStorage.setItem('mindspark:backup:'+id, json); }catch(e){}   // refresh local copy
+      this._putBackup(id, json, false);           // refresh local copy
       return parsed;
     }catch(e){
       console.warn('CloudStore.get', e);
@@ -1043,6 +1047,55 @@ const CloudStore = {
   _localBackup(id){
     try{ const s=localStorage.getItem('mindspark:backup:'+id); return s?JSON.parse(s):null; }catch(e){ return null; }
   },
+  // The local backups are kept within bounds. Every map ever opened used to
+  // leave a full copy in localStorage for good, until the ~5 MB quota filled
+  // and the one backup that mattered - from a save that then failed - could
+  // not be written. Now the BACKUP_KEEP most recently used are kept, and a full
+  // quota evicts the least recently used first. A backup written by a save that
+  // has not reached the forge yet (`dirty`) may be the only copy of that edit:
+  // it is never evicted to make room.
+  _backupMeta(){
+    try{ const o=JSON.parse(localStorage.getItem('mindspark:backupMeta')||'{}'); return (o && typeof o==='object' && !Array.isArray(o)) ? o : {}; }
+    catch(e){ return {}; }
+  },
+  _saveBackupMeta(meta){ try{ localStorage.setItem('mindspark:backupMeta', JSON.stringify(meta)); }catch(e){} },
+  // Ids of stored backups that may go, least recently used first: never a dirty
+  // one, never `keep`. A backup from before this bookkeeping counts as oldest.
+  _evictableBackups(meta, keep){
+    const ids=[];
+    for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(k && k.startsWith('mindspark:backup:')) ids.push(k.slice('mindspark:backup:'.length)); }
+    const t=id=>(meta[id] && meta[id].t) || 0;
+    return ids.filter(id=>id!==keep && !(meta[id] && meta[id].dirty)).sort((a,b)=>t(a)-t(b));
+  },
+  _putBackup(id, json, dirty){
+    const meta=this._backupMeta();
+    let ok=false, victims=null;
+    for(;;){
+      try{ localStorage.setItem('mindspark:backup:'+id, json); ok=true; break; }
+      catch(e){
+        if(!isQuotaError(e)) break;
+        victims = victims || this._evictableBackups(meta, id);
+        const v=victims.shift(); if(v==null) break;
+        try{ localStorage.removeItem('mindspark:backup:'+v); }catch(_){}
+        delete meta[v];
+      }
+    }
+    if(ok){
+      meta[id]={ t:Date.now(), dirty:!!dirty };
+      const clean=this._evictableBackups(meta, id), over=clean.length+(dirty?0:1)-BACKUP_KEEP;
+      for(const v of clean.slice(0, Math.max(0, over))){ try{ localStorage.removeItem('mindspark:backup:'+v); }catch(_){} delete meta[v]; }
+    }
+    this._saveBackupMeta(meta);
+    return ok;
+  },
+  _backupSynced(id){
+    const meta=this._backupMeta();
+    if(meta[id] && meta[id].dirty){ meta[id].dirty=false; this._saveBackupMeta(meta); }
+  },
+  _dropBackup(id){
+    try{ localStorage.removeItem('mindspark:backup:'+id); }catch(e){}
+    const meta=this._backupMeta(); if(id in meta){ delete meta[id]; this._saveBackupMeta(meta); }
+  },
   async save(map){
     map.updated=Date.now();
     // Store compact (not pretty-printed): pretty-printing inflates large maps
@@ -1052,7 +1105,7 @@ const CloudStore = {
     // Durability net: keep a local copy *before* the network write, so a failed
     // or interrupted GitHub save can never lose the user's edits.
     // lastBackupOk lets a failed sync say truthfully whether this copy exists.
-    try{ localStorage.setItem('mindspark:backup:'+map.id, json); this.lastBackupOk=true; }catch(e){ this.lastBackupOk=false; }
+    this.lastBackupOk=this._putBackup(map.id, json, true);
     const entry={id:map.id, title:map.title, color:map.color, updated:map.updated};
     if(map.pinned) entry.pinned=true;
     const i=this.index.findIndex(m=>m.id===map.id);
@@ -1076,6 +1129,7 @@ const CloudStore = {
       ? [ this._action(path, json), this._action('_index.json', JSON.stringify(this.index)) ]
       : [ this._action(path, json) ], path);
     if(indexDue) this._idxStamp[map.id]=entry.updated;
+    this._backupSynced(map.id);                    // the forge has it now: the backup is only a cache again
   },
   async remove(id){
     const path=`maps/${id}.json`;
@@ -1104,7 +1158,7 @@ const CloudStore = {
       throw e;
     }
     delete this.shas[id];
-    try{ localStorage.removeItem('mindspark:backup:'+id); }catch(e){}
+    this._dropBackup(id);
   },
   // Version history = the forge's commit history for the map's JSON file.
   async history(id){
@@ -5129,8 +5183,48 @@ function toggleMdMode(on){
 // map.layoutConfig, but that field was not in the snapshot, so the entry was
 // dropped as "unchanged" below and the next undo reverted the previous node
 // edit instead. restore() must put back every field listed here.
+//
+// Undo keeps up to 50 entries, and each used to carry every attached image in
+// full: a map with a few photos held fifty copies of them. An image now goes
+// into an entry as {"$hi":key} and its data is kept once, in histImages. A real
+// image is always a string, so the object form cannot be mistaken for one.
+const HIST_IMG_MIN = 1024;                 // shorter images stay inline
+const histImages = { byKey:new Map(), byUrl:new Map(), next:1, chars:0, keptChars:0, pushes:0 };
+function histPackNodes(nodes){
+  let out=null;
+  for(const id in nodes){
+    const n=nodes[id], im=n && n.image;
+    if(typeof im!=='string' || im.length<HIST_IMG_MIN) continue;
+    let k=histImages.byUrl.get(im);
+    if(!k){ k=histImages.next++; histImages.byUrl.set(im,k); histImages.byKey.set(k,im); histImages.chars+=im.length; }
+    if(!out) out=Object.assign({}, nodes);
+    out[id]=Object.assign({}, n, {image:{$hi:k}});
+  }
+  return out || nodes;
+}
+function histUnpackNodes(nodes){
+  for(const id in nodes){
+    const n=nodes[id];
+    if(n && n.image && typeof n.image==='object'){ const im=histImages.byKey.get(n.image.$hi); if(im) n.image=im; else delete n.image; }
+  }
+  return nodes;
+}
+// Forget images no entry names any more (removed from the map and since
+// scrolled out of undo, or left behind by another map). Scanning costs a pass
+// over every entry, so it runs once per 50 pushes - the time it takes an entry
+// to scroll out - or sooner if the pool has doubled since the last scan.
+function histPruneImages(){
+  if(!histImages.byKey.size) return;
+  histImages.pushes++;
+  if(histImages.pushes < 50 && histImages.chars <= 2*histImages.keptChars + 4e6) return;
+  histImages.pushes=0;
+  const live=new Set();
+  for(const s of history) for(const m of s.matchAll(/\{"\$hi":(\d+)\}/g)) live.add(+m[1]);
+  for(const [k,im] of histImages.byKey) if(!live.has(k)){ histImages.byKey.delete(k); histImages.byUrl.delete(im); histImages.chars-=im.length; }
+  histImages.keptChars=histImages.chars;
+}
 function historySnapshot(){
-  return JSON.stringify({nodes:map.nodes,rootId:map.rootId,title:map.title,color:map.color,links:map.links||[],layout:map.layout,vars:map.vars||{},
+  return JSON.stringify({nodes:histPackNodes(map.nodes),rootId:map.rootId,title:map.title,color:map.color,links:map.links||[],layout:map.layout,vars:map.vars||{},
     style:map.style, layoutPreset:map.layoutPreset, layoutParams:map.layoutParams,
     layoutConfig:map.layoutConfig, styleConfig:map.styleConfig,
     lookConfig:map.lookConfig, themeConfig:map.themeConfig});
@@ -5142,13 +5236,14 @@ function pushHistory(){
   history.push(snapshot);
   if(history.length>50) history.shift();
   hpos=history.length-1;
+  histPruneImages();
   updateUndo();
   scheduleSave();                              // any change to history persists
   if(typeof Collab!=='undefined') Collab.onLocalChange();   // broadcast edits to live collaborators
   if(mdMode && !_mdSyncing) syncTextFromMap();                // keep the Markdown editor in sync with canvas edits
 }
 function updateUndo(){ $('#undo').disabled=hpos<=0; $('#redo').disabled=hpos>=history.length-1; }
-function restore(s){ const o=JSON.parse(s); map.nodes=o.nodes; map.rootId=o.rootId; map.title=o.title; map.color=o.color; if(o.links) map.links=o.links; if(o.layout) map.layout=o.layout; if(o.vars) map.vars=o.vars;
+function restore(s){ const o=JSON.parse(s); map.nodes=histUnpackNodes(o.nodes); map.rootId=o.rootId; map.title=o.title; map.color=o.color; if(o.links) map.links=o.links; if(o.layout) map.layout=o.layout; if(o.vars) map.vars=o.vars;
   // Absent in the snapshot means absent on the map: a setting the user had just
   // added must go away on undo, so these are assigned, not guarded.
   map.style=o.style; map.layoutPreset=o.layoutPreset; map.layoutParams=o.layoutParams; map.layoutConfig=o.layoutConfig; map.styleConfig=o.styleConfig; map.lookConfig=o.lookConfig; map.themeConfig=o.themeConfig;
@@ -6528,7 +6623,7 @@ function startEdit(id, seed){
         const titleText = newText.replace(/<[^>]+>/g,'').replace(/&nbsp;/g,' ').trim() || 'Untitled';
         map.title = titleText;
         $('#mapTitle').value = titleText;
-        refreshList();
+        renameActiveListRow();
         // keep the tab label live too (mirrors the #mapTitle input handler)
         if(_tabActive>=0 && _tabs[_tabActive]) _tabs[_tabActive].title=titleText;
         const _tabLbl=document.querySelector('#tabRow .tab.active .tab-title'); if(_tabLbl) _tabLbl.textContent=titleText||'Untitled';
@@ -8480,8 +8575,19 @@ $('#mapTitle').addEventListener('input',e=>{
   map.titleAuto=false;          // user took control - stop mirroring the root text
   if(_tabActive>=0 && _tabs[_tabActive]) _tabs[_tabActive].title=e.target.value;   // keep the tab label live
   const tt=document.querySelector('#tabRow .tab.active .tab-title'); if(tt) tt.textContent=e.target.value||'Untitled';
-  scheduleSave(); refreshList();
+  scheduleSave(); renameActiveListRow();
 });
+// The title box calls this on every keystroke. refreshList() rebuilds the whole
+// sidebar and, in server mode, fetches /api/maps first: one request per key
+// typed. The open map's row is normally already listed, so just relabel it.
+// A shared map is not in "Your maps" and its row keeps the title it was saved
+// under, so there is nothing to relabel.
+function renameActiveListRow(){
+  if(!map || map._cloudView) return;
+  const nm=document.querySelector('#mapList .map-item.active:not(.shared-row) .nm');
+  if(nm) nm.textContent=map.title||'Untitled';
+  else refreshList();
+}
 
 /* ---------- autosave ---------- */
 function scheduleSave(){
@@ -9089,8 +9195,11 @@ function assemblePrompt(rootId){
 // LLM_MAX_TOKENS is the output ceiling sent with every request. 1024 was
 // enough for "Summarize" and silently cut "Expand" and "Outline" mid-sentence,
 // with nothing telling the user the second half was missing; `truncated` is
-// how each provider reports that, so the panel can say so.
-const LLM_MAX_TOKENS = 4096;
+// how each provider reports that, so the panel can say so. Current Claude
+// models always think before answering, and the thinking counts against this
+// ceiling even though it is not shown, so 4096 cut long answers short again.
+// It is a ceiling, not a charge: only the tokens produced are billed.
+const LLM_MAX_TOKENS = 16000;
 // A provider is DATA - a label, a URL and a wire shape - so the user can add
 // their own from Preferences (Ollama on a laptop, LM Studio, vLLM, Mistral,
 // Together, a company gateway) without a code change, and carry the list in
@@ -9103,20 +9212,34 @@ const LLM_SHAPES = {
     headers:(key)=>({'content-type':'application/json', ...(key ? {'Authorization':'Bearer '+key} : {})}),
     body:(model,prompt)=>JSON.stringify({model, messages:[{role:'user',content:prompt}]}),
     extract:(d)=> (d.choices&&d.choices[0]&&d.choices[0].message&&d.choices[0].message.content||'').trim(),
-    truncated:(d)=> !!(d.choices&&d.choices[0]&&d.choices[0].finish_reason==='length')
+    truncated:(d)=> !!(d.choices&&d.choices[0]&&d.choices[0].finish_reason==='length'),
+    // A declined request: the model's own refusal text, or a content filter.
+    refused:(d)=>{
+      const c=d.choices&&d.choices[0]; if(!c) return null;
+      const why=c.message && typeof c.message.refusal==='string' && c.message.refusal.trim();
+      if(why) return { reason: why };
+      return c.finish_reason==='content_filter' ? { reason: '' } : null;
+    }
   },
   anthropic: {
     headers:(key)=>({'content-type':'application/json', ...(key ? {'x-api-key':key} : {}),'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'}),
     body:(model,prompt)=>JSON.stringify({model, max_tokens:LLM_MAX_TOKENS, messages:[{role:'user',content:prompt}]}),
     extract:(d)=> (d.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('\n').trim(),
-    truncated:(d)=> d.stop_reason==='max_tokens'
+    truncated:(d)=> d.stop_reason==='max_tokens',
+    // A safety classifier declined the request: HTTP 200, stop_reason
+    // 'refusal', and stop_details saying which category, when it says.
+    refused:(d)=>{
+      if(d.stop_reason!=='refusal') return null;
+      const sd=d.stop_details||{};
+      return { reason: typeof sd.explanation==='string' ? sd.explanation.trim() : '', category: typeof sd.category==='string' ? sd.category : '' };
+    }
   }
 };
 // The shipped providers. Their ids are reserved: a user-defined provider cannot
 // take one over, because a shared preferences file could otherwise point a
 // stored Anthropic key at a stranger's URL.
 const LLM_BUILTIN = [
-  { id:'anthropic',  label:'Anthropic (Claude)',       shape:'anthropic', url:'https://api.anthropic.com/v1/messages',       defaultModel:'claude-opus-5',
+  { id:'anthropic',  label:'Anthropic (Claude)',       shape:'anthropic', url:'https://api.anthropic.com/v1/messages',       defaultModel:'claude-opus-5-5',
     // Model ids that no longer exist at the API. A stored one is replaced by the
     // default rather than sent, the same way RETIRED_THEMES migrates theme ids.
     retiredModel:/^claude-(?:instant|2|3)\b/ },
@@ -9171,7 +9294,7 @@ function llmProviders(){
     const sh=LLM_SHAPES[p.shape];
     out[p.id]={ ...p, needsKey: p.needsKey!==false, custom: !LLM_BUILTIN.some(b=>b.id===p.id),
       headers:(key)=>({ ...sh.headers(key), ...(p.extraHeaders ? p.extraHeaders() : {}) }),
-      body:sh.body, extract:sh.extract, truncated:sh.truncated };
+      body:sh.body, extract:sh.extract, truncated:sh.truncated, refused:sh.refused };
   }
   return out;
 }
@@ -9439,8 +9562,12 @@ function showBuildPrompt(nodeId){
       const r=await fetch(cfg.url,{method:'POST',headers:cfg.headers(key),body:cfg.body(mdl,full)});
       if(!r.ok){ const t=await r.text(); throw new Error('HTTP '+r.status+' - '+t.slice(0,200)); }
       const data=await r.json();
-      const answer=cfg.extract(data)||'(empty response)';
       res.innerHTML='';
+      const refusal=cfg.refused ? cfg.refused(data) : null;
+      const text=cfg.extract(data);
+      if(refusal && !text){ res.appendChild(llmRefusalNote(refusal)); toast('The model declined this request'); return; }
+      if(refusal) res.appendChild(llmRefusalNote(refusal));
+      const answer=text||'(empty response)';
       const pre=document.createElement('div'); pre.className='bp-answer'; pre.textContent=answer;
       if(cfg.truncated && cfg.truncated(data)){
         const cut=document.createElement('div'); cut.className='bp-warn';
@@ -9503,6 +9630,17 @@ function addResponseAsNodes(parentId, answer){
   if(parent.collapsed) parent.collapsed=false;   // the user asked to see these
   autoLayout(); pushHistory(); scheduleSave();
   return added;
+}
+
+// What the panel shows when the model declines. An empty answer used to read
+// "(empty response)", which looked like a fault and invited retrying as is.
+function llmRefusalNote(refusal){
+  const el=document.createElement('div'); el.className='bp-warn';
+  el.textContent='⚠ The model declined this request'
+    + (refusal.category ? ' (category: '+refusal.category+')' : '')
+    + (refusal.reason ? ': '+refusal.reason : '.')
+    + ' Rephrase the task or run it on different text; sending it unchanged will most likely be declined again.';
+  return el;
 }
 
 /* ============================================================
@@ -15142,7 +15280,10 @@ function applyLook(id){
   //    without this render() first it would compute positions from
   //    outdated sizes.
   if(map){ render(); autoLayout(); }
-  const look=LOOKS.find(l=>l.id===id);
+  remeasureForLookFont(LOOKS.find(l=>l.id===id));
+  _syncLookFx();
+}
+function remeasureForLookFont(look){
   if(look && look.font && look.font!=='inherit' && document.fonts && document.fonts.load){
     const fontName = look.font.split(',')[0];   // '"Caveat"' from '"Caveat",cursive' - the
                                                   // actual web font; the rest is just a
@@ -15156,8 +15297,13 @@ function applyLook(id){
       if(map){ render(); autoLayout(); }
     }).catch(()=>{});
   }
-  _syncLookFx();
 }
+// The web-font stylesheet no longer blocks first paint (see boot.js), so the
+// look applied at boot can ask for its font before the font is even declared,
+// and get nothing. boot.js says when the stylesheet is in; ask again then.
+window.addEventListener('ms-fonts-ready', ()=>{
+  remeasureForLookFont(LOOKS.find(l=>l.id===(document.documentElement.getAttribute('data-look')||'office')));
+});
 // Interface layout: how the chrome itself is arranged. 'modern' is the local
 // shell (full-width top bar + status bar with hint/overview); 'classic' is
 // the upstream repo's floating shell (toolbar floats over the canvas, zoom +
@@ -16862,6 +17008,7 @@ const PREFS = [
   { key:'mindspark:userTemplates',     kind:'content',   section:'My content', label:'Saved templates',   show:v=>{ try{ return JSON.parse(v).map(t=>t.name).join(', '); }catch(e){ return '(unreadable)'; } } },
   // Caches - never edited, only counted; "Clear everything" removes them
   { prefix:'mindspark:backup:',        kind:'cache',     section:'Storage',    label:'Local map backups' },
+  { key:'mindspark:backupMeta',        kind:'cache',     section:'Storage',    label:'Local map backup ages' },
   { prefix:'mindspark:view:',          kind:'cache',     section:'Storage',    label:'Remembered camera positions' },
   { prefix:'mindspark:vars:',          kind:'cache',     section:'Storage',    label:'Prompt variable values' },
   { prefix:'mindspark:gh-stars:',      kind:'cache',     section:'Storage',    label:'GitHub star counts' },
@@ -18774,7 +18921,7 @@ async function _recoverCloudSave(ce){
     const link=location.origin+location.pathname+'#shared='+room+':'+token;
     try{ window.history.replaceState(null,'',link); }catch(e){}
     try{ await navigator.clipboard.writeText(link); }catch(e){ console.warn('clipboard write failed:', e.message); toast('Could not copy the link'); }
-    _cloudPollSig=JSON.stringify(_shareePayload(map)); stopCloudPoll(); startCloudPoll(room);
+    _cloudPollSig=JSON.stringify(_shareePayload(map)); _cloudPollRev=null; stopCloudPoll(); startCloudPoll(room);
     toast('Old share link was out of sync - created a fresh editable link (copied). Re-share it with collaborators.');
     return true;
   } finally { map._healing=false; }
@@ -18792,6 +18939,8 @@ async function _doCloudSave(ce, retried){
     if(res && res.map) adoptCloudMerged(res.map);
     map._cloudBase=_cloneObj(_shareePayload(map));   // base = what's now on the server
     _cloudPollSig = JSON.stringify(res && res.map ? res.map : _shareePayload(map));
+    if(res && res.map) _noteCloudRev(r); else _cloudPollRev=null;   // what we hold is that revision
+    nudgeCloudPoll();
     $('#savePill').classList.remove('saving'); $('#saveText').textContent='Saved';
   }catch(e){
     if(!retried && /\b403\b/.test(String(e.message))){
@@ -18824,26 +18973,63 @@ function flushCloudSave(){
   if(!ops.length) return;
   try{ _collabFetch(url, { method:'PATCH', headers:{'Content-Type':'application/json','X-Edit-Token':ce.token}, body:JSON.stringify({ops}) }).catch(()=>{}); }catch(e){}
 }
-// Lightweight polling so shared maps reflect others' edits without a live session.
-function startCloudPoll(id){ stopCloudPoll(); _cloudPollTimer=setInterval(()=>cloudPollOnce(id), 5000); }
-function stopCloudPoll(){ if(_cloudPollTimer){ clearInterval(_cloudPollTimer); _cloudPollTimer=0; } }
+// Polling, so shared maps reflect others' edits without a live session.
+// A fixed 5 s was about 17,000 requests a day for every open tab, each one
+// downloading the whole map. Now the wait grows by half while nothing changes,
+// up to 30 s, and drops back to 5 s on any change, local or remote, or when the
+// tab comes back into view. And once the worker has said which revision the map
+// is at, a poll asks ?since=<rev>: the answer is an empty 204 while it is
+// unchanged. A worker too old to know revisions sends the map every time, and
+// the signature check below still catches "no change".
+const CLOUD_POLL_MIN=5000;
+const CLOUD_POLL_MAX=30000;
+let _cloudPollId=null, _cloudPollWait=CLOUD_POLL_MIN, _cloudPollRev=null;
+function _cloudPollArm(id, wait){ clearTimeout(_cloudPollTimer); _cloudPollTimer=setTimeout(()=>_cloudPollTick(id), wait); }
+function startCloudPoll(id){ stopCloudPoll(); _cloudPollId=id; _cloudPollWait=CLOUD_POLL_MIN; _cloudPollArm(id, _cloudPollWait); }
+function stopCloudPoll(){ if(_cloudPollTimer){ clearTimeout(_cloudPollTimer); _cloudPollTimer=0; } _cloudPollId=null; }
+async function _cloudPollTick(id){
+  _cloudPollTimer=0;
+  let changed=false;
+  try{ changed=await cloudPollOnce(id); }catch(e){}
+  if(_cloudPollId!==id || _cloudPollTimer) return;       // stopped, or re-armed while this one was out
+  _cloudPollWait = changed ? CLOUD_POLL_MIN : Math.min(CLOUD_POLL_MAX, Math.round(_cloudPollWait*1.5));
+  _cloudPollArm(id, _cloudPollWait);
+}
+// Someone is working on the map now: poll at the quick rate again, `wait` ms from now.
+function nudgeCloudPoll(wait){
+  if(!_cloudPollId) return;
+  _cloudPollWait=CLOUD_POLL_MIN;
+  if(_cloudPollTimer) _cloudPollArm(_cloudPollId, wait==null ? CLOUD_POLL_MIN : wait);
+}
+function _noteCloudRev(r){ const v=r && r.headers && r.headers.get('X-Map-Rev'); _cloudPollRev = (v!=null && /^\d+$/.test(v)) ? v : null; }
+// Returns true when the map on screen changed.
 async function cloudPollOnce(id){
-  if(!map || document.hidden) return;
-  if(map._cloudView!==id){ stopCloudPoll(); return; }   // switched away -> stop; never adopt onto another map
-  const url=sharedApiUrl(id); if(!url) return;
-  let data; try{ const r=await _collabFetch(url); if(!r.ok) return; data=await r.json(); }catch(e){ return; }
+  if(!map || document.hidden) return false;
+  if(map._cloudView!==id){ stopCloudPoll(); return false; }   // switched away -> stop; never adopt onto another map
+  const url=sharedApiUrl(id); if(!url) return false;
+  const rev=_cloudPollRev;
+  let data, r;
+  try{
+    r=await _collabFetch(rev!=null ? url+'?since='+rev : url);
+    if(r.status===204) return false;                     // unchanged since `rev`
+    if(!r.ok) return false;
+    data=await r.json();
+  }catch(e){ return false; }
+  if(!map || map._cloudView!==id) return false;          // switched away while the request was out
   const sig=JSON.stringify(data);
-  if(sig===_cloudPollSig) return;                        // nothing new since last poll
+  if(sig===_cloudPollSig){ _noteCloudRev(r); return false; }   // nothing new since last poll
   if(map._cloudEdit){
     const pending = cloudDiff(map._cloudBase||_shareePayload(map), _shareePayload(map)).length>0;
-    if(pending) return;                                  // don't stomp unsaved local edits; next save merges
+    if(pending) return false;                            // don't stomp unsaved local edits; next save merges
     adoptCloudMerged(data); map._cloudBase=_cloneObj(_shareePayload(map));
   } else {
     adoptCloudMerged(data);                              // read-only viewer reflects latest
   }
-  _cloudPollSig=sig;
+  _cloudPollSig=sig; _noteCloudRev(r);
+  return true;
 }
 window.addEventListener('pagehide', stopCloudPoll);
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) nudgeCloudPoll(0); });
 // Measure the shared banner's real height into a CSS var so the app/canvas offset
 // adapts when the text wraps (e.g. narrow screens) instead of guessing a fixed px.
 function _setBannerHeightVar(b){
@@ -18890,7 +19076,7 @@ function _applySharedMap(id, token, data){
   // entry (that produced a duplicate sidebar row).
   if(!(typeof _sharedByMeStore==='function' && _sharedByMeStore().some(x=>(x.room||x.id)===id)))
     rememberSharedMap({ id, token, title: map.title, color: map.color });
-  _cloudPollSig = JSON.stringify(data);
+  _cloudPollSig = JSON.stringify(data); _cloudPollRev=null;
   startCloudPoll(id);
   let tries=0;
   const rebase=()=>{ if(editable) map._cloudBase=_cloneObj(_shareePayload(map)); };
@@ -18910,7 +19096,7 @@ function exitSharedMode(){
   READONLY=false;
   if(typeof CloudStore!=='undefined' && CloudStore.user) showUserPill();   // restore your account pill
   const t=$('#mapTitle'); if(t) t.readOnly=false;
-  _cloudPollSig='';
+  _cloudPollSig=''; _cloudPollRev=null;
   if((location.hash||'').indexOf('#shared=')===0){
     try{ window.history.replaceState(null,'', location.origin+location.pathname+location.search); }catch(e){}
   }
