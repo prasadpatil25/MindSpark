@@ -79,6 +79,15 @@ export default {
       return handleImport(request, env);
     }
 
+    // Forge API proxy: the page calls /api/gh/<path> instead of
+    // https://api.github.com/<path>, so a browser that cannot open a connection
+    // to GitHub's API (filtered network, corporate proxy, DNS block) still signs
+    // in. Fixed upstream and same-origin callers only, so this is not a relay
+    // for arbitrary hosts.
+    if (url.pathname === '/api/gh' || url.pathname.startsWith('/api/gh/')) {
+      return ghProxy(request, env, url);
+    }
+
     if (url.pathname === '/callback') {
       const code = url.searchParams.get('code');
       const state = (url.searchParams.get('state') || '').replace(/[^A-Za-z0-9_-]/g, '');
@@ -117,6 +126,54 @@ export default {
     return new Response('Not found', { status: 404 });
   }
 };
+
+// Proxy for the forge REST API: /api/gh/<path> -> https://api.github.com/<path>.
+// The deployer's browser may sit on a network that cannot reach api.github.com,
+// which the app otherwise reports as a sign-in failure. Only the fixed upstream
+// is proxied, only same-origin callers are served, and the answer's CORS headers
+// stay ours.
+async function ghProxy(request, env, url) {
+  const allowed = (env.ALLOWED_ORIGIN || '').replace(/\/+$/, '');
+  const origin = request.headers.get('Origin') || '';
+  const cors = {
+    'Access-Control-Allow-Origin': allowed || origin || '*',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Authorization, Accept, Content-Type, If-Match, If-None-Match, X-GitHub-Api-Version',
+    'Access-Control-Expose-Headers': 'Link, ETag, X-RateLimit-Remaining, X-RateLimit-Reset',
+    'Vary': 'Origin'
+  };
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
+  if (allowed && origin && origin !== allowed) {
+    return new Response(JSON.stringify({ error: 'origin not allowed' }), {
+      status: 403, headers: { ...cors, 'Content-Type': 'application/json' }
+    });
+  }
+  const target = 'https://api.github.com' + url.pathname.slice('/api/gh'.length) + url.search;
+  const headers = new Headers({ 'User-Agent': 'MindSpark', 'Accept': 'application/vnd.github+json' });
+  for (const name of ['authorization', 'accept', 'content-type', 'if-match', 'if-none-match', 'x-github-api-version']) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  const init = { method: request.method, headers };
+  if (request.method !== 'GET' && request.method !== 'HEAD') init.body = await request.arrayBuffer();
+  let upstream;
+  try { upstream = await fetch(target, init); }
+  catch (e) {
+    return new Response(JSON.stringify({ error: 'github unreachable' }), {
+      status: 502, headers: { ...cors, 'Content-Type': 'application/json' }
+    });
+  }
+  const out = new Headers(cors);
+  for (const [key, value] of upstream.headers) {
+    // GitHub answers with 'access-control-allow-origin: *'; copying that would
+    // widen this proxy past the origin check above, so CORS stays ours.
+    if (key === 'set-cookie' || key === 'content-encoding' || key === 'content-length'
+      || key === 'transfer-encoding' || key === 'vary' || key.startsWith('access-control-')) continue;
+    out.set(key, value);
+  }
+  out.set('Vary', 'Origin');   // the answer depends on who asked
+  return new Response(upstream.body, { status: upstream.status, headers: out });
+}
 
 // HTML page returned to the popup: posts the result to the opener, then closes.
 function resultPage(token, state, error, allowedOrigin) {

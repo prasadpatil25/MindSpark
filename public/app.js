@@ -506,7 +506,14 @@ const CloudStore = {
   // on every read and every write); GitHub and Gitea ignore it entirely.
   forge:FORGES[DEFAULT_FORGE], instance:null, branch:null,
 
-  _apiBase(){ return this.forge.apiBase(this.instance); },
+  // GitHub can be proxied through this origin (see forgeApiBase); the other
+  // forges always use their own base. A page that lifts this object out of
+  // app.js without forgeApiBase in scope keeps the direct base.
+  _apiBase(){
+    const forge = this.forge;
+    const proxied = forge && forge.id === 'github' && typeof forgeApiBase === 'function' ? forgeApiBase(forge, this.instance) : '';
+    return proxied || (forge ? forge.apiBase(this.instance) : '');
+  },
   _api(path){ return this._apiBase() + path; },
   // The coordinates every forge request needs, assembled in ONE place so a
   // descriptor method can never be handed a half-populated set.
@@ -647,7 +654,20 @@ const CloudStore = {
     let r;
     try{ r=await this._fetch(this._api('/user'),{},t); }
     catch(e){
-      throw new Error('Could not reach '+(this.instance||this.forge.label)+'. Check the address, that the instance is reachable from this browser, and that it allows cross-origin API requests from '+location.origin+'.');
+      // One message used to cover two failures, and its "allows cross-origin API
+      // requests" advice pointed at a setting that does not exist when the
+      // request had never left the machine. Separate them.
+      const label = this.instance || this.forge.label;
+      let host = label, probeUrl = '';
+      try{ host = new URL(this._api('/')).host; probeUrl = this._api('/'); }catch(_){}
+      console.warn('Could not reach '+this.forge.label+' ('+host+'):', e && e.message ? e.message : e);
+      const answered = probeUrl && typeof forgeHostResponds === 'function' ? await forgeHostResponds(probeUrl) : false;
+      if(answered){
+        throw new Error(host+' answered, but the browser would not let this page read the response: '+location.origin+' is not allowed by that host\'s CORS headers. '
+          + 'GitHub allows every origin, so a proxy or a header rewrite between the two is the usual cause; a self-hosted instance needs CORS enabled in its own settings.');
+      }
+      throw new Error('The browser could not open a connection to '+host+' at all, which is DNS, a firewall, a VPN or a blocking proxy rather than a MindSpark setting. '
+        + 'Let this network reach '+host+', or set GH_OAUTH.apiProxy (and deploy the Worker) so the request leaves from your own origin.');
     }
     if(!r.ok) throw new Error('Invalid '+this.forge.label+' token (HTTP '+r.status+')');
     const u=await r.json();
@@ -17869,13 +17889,45 @@ function hideUserPill(){ const pill=$('#userPill'); if(pill) pill.style.display=
 const GH_OAUTH = {
   clientId: 'Ov23liCukvrI3Zs9p3Px',
   workerUrl: 'https://mindspark-oauth.githubpage.workers.dev/',
-  appOrigin: 'https://mindspark.githubpage.workers.dev'
+  appOrigin: 'https://mindspark.githubpage.workers.dev',
+  // Optional: a same-origin path that proxies the forge API (see /api/gh in
+  // worker/oauth-worker.js). Set it when the browser cannot open a connection to
+  // api.github.com - a filtered network, a corporate proxy, a DNS block - so the
+  // page talks to its own origin and the Worker does the outbound request.
+  // Blank keeps the direct api.github.com base, which is what every deployment
+  // that has no Worker needs.
+  apiProxy: ''
 };
 function oauthConfigured(){
   if(/(^|\.)github\.io$/.test(location.hostname)) return false;
   if(!(GH_OAUTH.clientId && GH_OAUTH.workerUrl && GH_OAUTH.appOrigin)) return false;
   let allowed; try{ allowed = new URL(GH_OAUTH.appOrigin).origin; }catch(e){ return false; }
   return allowed === location.origin;
+}
+// The forge API base this page should use. A deployment that runs the Worker on
+// its own origin can proxy the forge API through it (GH_OAUTH.apiProxy), which
+// keeps every request same-origin; everything else uses the forge's own URL.
+function forgeApiBase(forge, instance){
+  if(forge && forge.id === 'github' && GH_OAUTH.apiProxy){
+    const p = GH_OAUTH.apiProxy;
+    // A path resolves against this page, so it can only ever reach the origin
+    // the page itself came from: safe on any host, including a fork that copied
+    // public/ verbatim.
+    if(p.charAt(0) === '/') return location.origin + p;
+    // An absolute URL names the deployer's own Worker, which a copy of public/
+    // must not inherit. Same gate as token delivery: only a deployment that
+    // pinned its own appOrigin may redirect API traffic to another origin.
+    if(oauthConfigured()) return p.replace(/\/+$/, '');
+  }
+  return forge ? forge.apiBase(instance) : '';
+}
+// Why a browser refused a request: a no-cors fetch settles whenever ANY response
+// comes back, and rejects only when none did. That is the one browser-level
+// difference between "this origin may not read the answer" (CORS) and "this
+// origin cannot reach the host at all" (DNS, firewall, VPN, blocking proxy).
+async function forgeHostResponds(url){
+  try{ await fetch(url, {mode:'no-cors', cache:'no-store'}); return true; }
+  catch(e){ return false; }
 }
 // The popup normally reports back by postMessage before it closes itself. If it
 // closes and nothing arrives, the worker handed the token to some other origin
