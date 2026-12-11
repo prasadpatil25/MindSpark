@@ -116,6 +116,7 @@ const Q = {
   fMaps:   db.prepare('SELECT id FROM maps WHERE folder_id = ?'),
   mapData: db.prepare('SELECT data FROM maps WHERE id = ?'),
   mapRefile: db.prepare('UPDATE maps SET folder_id=?, data=? WHERE id=?'),
+  mapFolder: db.prepare('UPDATE maps SET folder_id=? WHERE id=?'),
   // version history
   vLatest: db.prepare('SELECT ts, data FROM map_versions WHERE id = ? AND ts <= ? ORDER BY ts DESC LIMIT 1'),
   vUpdate: db.prepare('UPDATE map_versions SET data = ? WHERE id = ? AND ts = ?'),
@@ -185,7 +186,9 @@ const folderParent = (folder) => {
 const refileMap = (id, folderId) => {
   const row = Q.mapData.get(id);
   if (!row) return;
-  let m; try { m = JSON.parse(row.data); } catch { return; }   // unreadable: the column still moves
+  let m = null;
+  try { m = JSON.parse(row.data); } catch { /* unreadable: the column moves, the bytes stay as they are */ }
+  if (!m) { Q.mapFolder.run(folderId, id); return; }
   if (folderId) m.folderId = folderId; else delete m.folderId;
   Q.mapRefile.run(folderId, JSON.stringify(m), id);
 };
