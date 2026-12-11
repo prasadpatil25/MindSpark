@@ -555,6 +555,30 @@ const REFRESH_RACE_MS=1500;
 // Pages of a folder listing read at most (CloudStore._listMapFiles): 100 x 100
 // map files, and a stop should a forge keep naming a next page.
 const TREE_PAGE_LIMIT=100;
+// ---- folders ---------------------------------------------------------------
+// Folders live in their own file, `_folders.json`, one row per folder:
+// {id, name, parentId, updated} and `deletedAt` once the folder is deleted, which
+// makes the row a tombstone. The id is what a map's `folderId` names, so moving a
+// folder never touches a map file.
+//
+// Merging two copies is per id. A tombstone wins whatever the clocks say, the
+// same rule map tombstones use and for the same reason: a delete must be final,
+// not a race the faster clock wins. `updated` then only decides between two live
+// rows (a rename racing a move), where a skewed clock costs at most a rename. A
+// tombstone keeps its `parentId`, which is how maps inside a deleted folder still
+// have somewhere to be shown (see folderTree()).
+function mergeFolders(mine, theirs){
+  const byId=new Map();
+  for(const f of (theirs||[])) if(f && f.id) byId.set(f.id, f);
+  for(const f of (mine||[])){
+    if(!f || !f.id) continue;
+    const other=byId.get(f.id);
+    if(!other){ byId.set(f.id, f); continue; }
+    if(!!f.deletedAt !== !!other.deletedAt) byId.set(f.id, f.deletedAt ? f : other);
+    else if(!f.deletedAt && (f.updated||0) > (other.updated||0)) byId.set(f.id, f);
+  }
+  return [...byId.values()];
+}
 // The files the store writes by read-merge-write, one row each: `version` names
 // the field holding that file's lock token, `merge(store)` folds in what the
 // forge holds now that we know our copy was stale. A table, because three places
@@ -564,7 +588,8 @@ const TREE_PAGE_LIMIT=100;
 // what makes a batch that touches several of them deterministic.
 const MERGED_FILES = {
   '_index.json':   { version:'indexSha',   merge: store => store._mergedIndex() },
-  '_deleted.json': { version:'deletedSha', merge: store => store._mergedDeleted() }
+  '_deleted.json': { version:'deletedSha', merge: store => store._mergedDeleted() },
+  '_folders.json': { version:'foldersSha', merge: store => store._mergedFolders() }
 };
 const CloudStore = {
   token:null, user:null, repo:DEFAULT_REPO,
@@ -573,6 +598,9 @@ const CloudStore = {
   repoOwner:null,
   shas:{}, indexSha:null, index:[],
   deleted:[], deletedSha:null,
+  // Folder rows as stored, tombstones included: folderTree() needs a tombstone's
+  // parentId to place the maps still filed under it.
+  folders:[], foldersSha:null,
   // Which forge this session is signed in to, and (self-hosted only) where it
   // lives. Both are restored from localStorage by tryInit() before any request
   // is made, because _apiBase() is meaningless without them.
@@ -773,6 +801,7 @@ const CloudStore = {
       await this._ensureRepo();
       await this._loadIndex();
       await this._loadDeleted();
+      await this._loadFolders();
       return true;
     }catch(e){
       this.token=null; this.user=null;
@@ -812,6 +841,7 @@ const CloudStore = {
     await this._ensureRepo();
     await this._loadIndex();
     await this._loadDeleted();
+    await this._loadFolders();
     return this.user;
   },
   // The credentials and everything read with them. Which host and project the
@@ -820,6 +850,7 @@ const CloudStore = {
     this.token=null; this.user=null; this.branch=null;
     this.shas={}; this.indexSha=null; this.index=[];
     this.deleted=[]; this.deletedSha=null;
+    this.folders=[]; this.foldersSha=null;
     localStorage.removeItem(this._tokenKey());
     localStorage.removeItem(this._refreshKey());
   },
@@ -904,6 +935,23 @@ const CloudStore = {
     const mine=this.deleted.slice();
     await this._loadDeleted();
     for(const id of mine) if(!this.deleted.includes(id)) this.deleted.push(id);
+  },
+  // Folders are read as a whole file, like the index. A missing one is not an
+  // error: every map list written before folders existed has no such file.
+  async _fetchFoldersRaw(){
+    const r=await this._fetch(this.forge.contentsUrl(this._ref(), '_folders.json'));
+    if(r.status===404){ this.foldersSha=null; return []; }
+    if(!r.ok) throw new Error('Could not load folders (HTTP '+r.status+')');
+    const data=await r.json(); this.foldersSha=this.forge.readVersion(data);
+    try{ const a=JSON.parse(this._decode(data.content)); return Array.isArray(a)?a:[]; }catch(e){ return []; }
+  },
+  async _loadFolders(){ this.folders=await this._fetchFoldersRaw(); },
+  // Two devices renaming or deleting folders: re-read and merge, so neither one's
+  // write can drop the other's (mergeFolders decides who wins).
+  async _mergedFolders(){
+    let server=[];
+    try{ server=await this._fetchFoldersRaw(); }catch(e){ server=this.folders.slice(); }
+    this.folders=mergeFolders(this.folders, server);
   },
   // ---- versions ------------------------------------------------------------
   // One lock token per path, kept in the fields the rest of the store already
@@ -1019,7 +1067,10 @@ const CloudStore = {
         if(!r.ok) continue;
         const data=await r.json(); this.shas[id]=this.forge.readVersion(data);
         const m=JSON.parse(this._decode(data.content));
-        const e={id:m.id||id, title:m.title||'(untitled)', color:m.color, updated:m.updated||0}; if(m.pinned) e.pinned=true; out.push(e);
+        const e={id:m.id||id, title:m.title||'(untitled)', color:m.color, updated:m.updated||0};
+        if(m.pinned) e.pinned=true;
+        if(m.folderId) e.folderId=m.folderId;
+        out.push(e);
       }catch(e){}
     }
     return out;
@@ -1109,6 +1160,26 @@ const CloudStore = {
   },
   // public API matching ServerStore
   async list(){ return this.index.slice(); },
+  // Tombstones included on purpose: folderTree() walks a deleted folder's parentId
+  // to place the maps still filed under it. Nothing renders this array directly.
+  async listFolders(){ return this.folders.slice(); },
+  // Create, rename or move a folder. One file, one commit: a map names its folder
+  // by id, so no map is rewritten for this and nothing can be left half-moved.
+  async saveFolder(folder){
+    if(!folder || !folder.id) throw new Error('A folder needs an id');
+    if(folder.parentId===folder.id) throw new Error('A folder cannot be filed inside itself');
+    const row={ id:folder.id, name:folder.name || 'Folder', parentId:folder.parentId || null, updated:Date.now() };
+    // Read before writing: if this folder was deleted on another device while
+    // this tab still showed it, writing its row back would resurrect it, and the
+    // maps filed under it with it. The tombstone is final (mergeFolders).
+    await this._mergedFolders();
+    if(this.folders.some(f=>f.id===row.id && f.deletedAt)) throw new Error('That folder was deleted on another device.');
+    const i=this.folders.findIndex(f=>f.id===row.id);
+    if(i>=0) this.folders[i]=row; else this.folders.push(row);
+    await this._commitMerged('MindSpark: update _folders.json',
+      ()=>[this._action('_folders.json', JSON.stringify(this.folders))], null);
+    return row;
+  },
   // opts.backup=false: a read that only looks (cross-map search). Every read
   // used to refresh the local backup, so one search wrote every map into
   // localStorage, scanned all keys each time, and pushed the maps the user works
@@ -1216,6 +1287,10 @@ const CloudStore = {
     this.lastBackupOk=this._putBackup(map.id, json, true);
     const entry={id:map.id, title:map.title, color:map.color, updated:map.updated};
     if(map.pinned) entry.pinned=true;
+    // The folder is on the map (never only in the index): a device that saves an
+    // older copy of the map would otherwise undo a move made elsewhere, which is
+    // why `pinned` lives there too.
+    if(map.folderId) entry.folderId=map.folderId;
     const i=this.index.findIndex(m=>m.id===map.id);
     const prev=i>=0 ? this.index[i] : null;
     if(i>=0) this.index[i]=entry; else this.index.unshift(entry);
@@ -1228,6 +1303,7 @@ const CloudStore = {
     this._idxStamp=this._idxStamp||{};
     const written=this._idxStamp[map.id];
     const indexDue = !prev || prev.title!==entry.title || prev.color!==entry.color || !!prev.pinned!==!!entry.pinned
+      || (prev.folderId||null)!==(entry.folderId||null)
       || !(written>0) || entry.updated-written > INDEX_STAMP_MS;
     const path=`maps/${map.id}.json`;
     // The map and the index land together - one commit where the forge allows
