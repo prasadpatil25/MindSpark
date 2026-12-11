@@ -4,7 +4,7 @@
 // (folder-delete.test.mjs).
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadFns } from './helpers/load-app-fns.mjs';
+import { loadFns, loadConst } from './helpers/load-app-fns.mjs';
 import {
   loadStore, gitlabNet, commits, committed, actionsByPath,
 } from './helpers/cloudstore-harness.mjs';
@@ -160,6 +160,56 @@ describe('a map names its folder, and the index copies it', () => {
     await CloudStore.login('glpat-secret', 'gitlab', 'https://gitlab.com');
     const orphans = await CloudStore.orphanMaps();
     assert.deepEqual(orphans.map(o => [o.id, o.folderId]), [['lost', 'f9']]);
+  });
+});
+
+describe('ServerStore - the same three calls, against the server API', () => {
+  function harness(respond) {
+    const calls = [];
+    const fetch = async (url, opt = {}) => {
+      calls.push({ url, method: opt.method || 'GET', body: opt.body ? JSON.parse(opt.body) : null });
+      const [status, body] = respond(calls.at(-1));
+      return { ok: status < 400, status, json: async () => body };
+    };
+    const ServerStore = loadConst('ServerStore', { fetch, appUrl: u => '/' + u });
+    return { ServerStore, calls };
+  }
+
+  test('reading folders is one GET, and a failure is an empty list rather than a broken boot', async () => {
+    const { ServerStore, calls } = harness(() => [200, [{ id: 'f1', name: 'Work', parentId: null, updated: 5 }]]);
+    assert.deepEqual((await ServerStore.listFolders()).map(f => f.id), ['f1']);
+    assert.deepEqual(calls, [{ url: '/api/folders', method: 'GET', body: null }]);
+
+    const { ServerStore: broken } = harness(() => [500, { error: 'boom' }]);
+    assert.deepEqual(await broken.listFolders(), []);
+  });
+
+  test('a folder is created or moved with one POST carrying the whole row', async () => {
+    const { ServerStore, calls } = harness(() => [201, { ok: true }]);
+    await ServerStore.saveFolder({ id: 'f1', name: 'Work' });
+    assert.equal(calls[0].method, 'POST');
+    assert.equal(calls[0].url, '/api/folders');
+    assert.deepEqual(
+      { id: calls[0].body.id, name: calls[0].body.name, parentId: calls[0].body.parentId },
+      { id: 'f1', name: 'Work', parentId: null },
+    );
+    assert.equal(typeof calls[0].body.updated, 'number', 'the row is sortable without a server clock');
+  });
+
+  test('a refused folder write surfaces, and a folder cannot be filed in itself', async () => {
+    const { ServerStore } = harness(() => [400, { error: 'missing or unusable folder id' }]);
+    await assert.rejects(ServerStore.saveFolder({ id: 'f1', name: 'x' }), /400/);
+    await assert.rejects(ServerStore.saveFolder({ id: 'f1', parentId: 'f1' }), /inside itself/);
+  });
+
+  test('deleting asks the server to move by default, and reports what it took', async () => {
+    const { ServerStore, calls } = harness(() => [200, { ok: true, moved: 3, deleted: 0 }]);
+    assert.equal(await ServerStore.removeFolder('f1'), 0);
+    assert.equal(calls[0].url, '/api/folders/f1', 'no query means move them up');
+
+    const { ServerStore: taking, calls: takingCalls } = harness(() => [200, { ok: true, moved: 0, deleted: 2 }]);
+    assert.equal(await taking.removeFolder('f1', { deleteMaps: true }), 2);
+    assert.equal(takingCalls[0].url, '/api/folders/f1?deleteMaps=1');
   });
 });
 

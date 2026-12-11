@@ -132,6 +132,23 @@ const ServerStore = {
     }
     this._rev.delete(id);
   },
+  // Folders, matching CloudStore's shape. The server does the moving: deleting a
+  // folder re-files its maps (and child folders) up a level in the same
+  // transaction that removes the row, so nothing is left half-moved and there is
+  // no tombstone to resolve later as there is in cloud mode.
+  async listFolders(){ try{ return await this._j('api/folders'); }catch(e){ return []; } },
+  async saveFolder(folder){
+    if(!folder || !folder.id) throw new Error('A folder needs an id');
+    if(folder.parentId===folder.id) throw new Error('A folder cannot be filed inside itself');
+    await this._j('api/folders',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({id:folder.id, name:folder.name, parentId:folder.parentId || null, updated:Date.now()})});
+    return folder;
+  },
+  // Returns how many maps went with it (0 unless `deleteMaps`).
+  async removeFolder(id, opts={}){
+    const r=await this._j('api/folders/'+encodeURIComponent(id)+(opts.deleteMaps ? '?deleteMaps=1' : ''),{method:'DELETE'});
+    return (r && r.deleted) || 0;
+  },
   // Version history (SQLite-backed snapshots)
   async history(id){ try{ return await this._j('api/maps/'+id+'/versions'); }catch(e){ return []; } },
   async version(id, ref){ try{ return await this._j('api/maps/'+id+'/versions/'+ref); }catch(e){ return null; } }

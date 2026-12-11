@@ -77,20 +77,45 @@ db.exec(`
     PRIMARY KEY (id, ts)
   );
   CREATE INDEX IF NOT EXISTS idx_versions_id ON map_versions (id, ts DESC);
+  CREATE TABLE IF NOT EXISTS folders (
+    id        TEXT PRIMARY KEY,
+    name      TEXT NOT NULL DEFAULT 'Folder',
+    parent_id TEXT,
+    updated   INTEGER NOT NULL
+  );
 `);
 // Each map carries a revision, bumped on every write. A client sends the one it
 // last saw (If-Match) and a save from a tab that missed a change elsewhere gets
 // 409 instead of overwriting it - two tabs, or two people on one server, used to
 // overwrite each other without a word. Added to databases made before it.
-if (!db.prepare('PRAGMA table_info(maps)').all().some(c => c.name === 'rev'))
+const mapColumns = new Set(db.prepare('PRAGMA table_info(maps)').all().map(c => c.name));
+if (!mapColumns.has('rev'))
   db.exec('ALTER TABLE maps ADD COLUMN rev INTEGER NOT NULL DEFAULT 1');
+// The list has never returned `pinned`, so only the open map ever showed its pin;
+// `folder_id` would have hit the same gap. Both are columns rather than fields
+// read out of `data`, because the list is a single query and parsing every map to
+// find them would cost the whole list on every sidebar refresh.
+if (!mapColumns.has('pinned'))
+  db.exec('ALTER TABLE maps ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
+if (!mapColumns.has('folder_id'))
+  db.exec('ALTER TABLE maps ADD COLUMN folder_id TEXT');
 const Q = {
-  list:   db.prepare('SELECT id, title, color, updated FROM maps ORDER BY updated DESC'),
+  list:   db.prepare('SELECT id, title, color, updated, pinned, folder_id AS folderId FROM maps ORDER BY updated DESC'),
   get:    db.prepare('SELECT data, rev FROM maps WHERE id = ?'),
   rev:    db.prepare('SELECT rev FROM maps WHERE id = ?'),
-  insert: db.prepare('INSERT INTO maps (id,title,color,data,updated,rev) VALUES (?,?,?,?,?,1)'),
-  update: db.prepare('UPDATE maps SET title=?, color=?, data=?, updated=?, rev=rev+1 WHERE id=?'),
+  insert: db.prepare('INSERT INTO maps (id,title,color,data,updated,pinned,folder_id,rev) VALUES (?,?,?,?,?,?,?,1)'),
+  update: db.prepare('UPDATE maps SET title=?, color=?, data=?, updated=?, pinned=?, folder_id=?, rev=rev+1 WHERE id=?'),
   del:    db.prepare('DELETE FROM maps WHERE id = ?'),
+  // folders
+  fAll:    db.prepare('SELECT id, name, parent_id AS parentId, updated FROM folders ORDER BY name, id'),
+  fGet:    db.prepare('SELECT id, name, parent_id AS parentId, updated FROM folders WHERE id = ?'),
+  fInsert: db.prepare('INSERT INTO folders (id,name,parent_id,updated) VALUES (?,?,?,?)'),
+  fUpdate: db.prepare('UPDATE folders SET name=?, parent_id=?, updated=? WHERE id=?'),
+  fDel:    db.prepare('DELETE FROM folders WHERE id = ?'),
+  fReparent: db.prepare('UPDATE folders SET parent_id=? WHERE parent_id=?'),
+  fMaps:   db.prepare('SELECT id FROM maps WHERE folder_id = ?'),
+  mapData: db.prepare('SELECT data FROM maps WHERE id = ?'),
+  mapRefile: db.prepare('UPDATE maps SET folder_id=?, data=? WHERE id=?'),
   // version history
   vLatest: db.prepare('SELECT ts, data FROM map_versions WHERE id = ? AND ts <= ? ORDER BY ts DESC LIMIT 1'),
   vUpdate: db.prepare('UPDATE map_versions SET data = ? WHERE id = ? AND ts = ?'),
@@ -112,8 +137,10 @@ const inTransaction = (fn) => {
 const upsert = (m) => inTransaction(() => {
   const data = JSON.stringify(m);
   const updated = m.updated || Date.now();
-  const r = Q.update.run(m.title || 'Untitled map', m.color || null, data, updated, m.id);
-  if (r.changes === 0) Q.insert.run(m.id, m.title || 'Untitled map', m.color || null, data, updated);
+  const pinned = m.pinned ? 1 : 0;
+  const folderId = (typeof m.folderId === 'string' && m.folderId) ? m.folderId : null;
+  const r = Q.update.run(m.title || 'Untitled map', m.color || null, data, updated, pinned, folderId, m.id);
+  if (r.changes === 0) Q.insert.run(m.id, m.title || 'Untitled map', m.color || null, data, updated, pinned, folderId);
   const rev = Q.rev.get(m.id).rev;
   // Snapshot a version only when the content actually changed (skips no-op autosaves),
   // then prune to the most recent 50 per map. Saves within a minute of the newest
@@ -137,6 +164,44 @@ const upsert = (m) => inTransaction(() => {
   }
   return rev;
 });
+// ---- folders ----------------------------------------------------------------
+// A folder is a row: id, name, parent_id, updated. The id is what a map names in
+// its `folder_id`, so moving a folder never rewrites a map.
+//
+// Deleting one is a single transaction that does what cloud mode reaches with a
+// tombstone: the maps filed directly in it move up a level (their `data` too, so
+// the column and the map never disagree), child folders move up, and only
+// `deleteMaps` takes the maps with it - the explicit choice, never the default.
+const upsertFolder = (f) => inTransaction(() => {
+  if (Q.fUpdate.run(f.name, f.parentId, f.updated, f.id).changes === 0)
+    Q.fInsert.run(f.id, f.name, f.parentId, f.updated);
+});
+// The parent a deleted folder's contents move to: its own parent, or the top
+// level when that row is gone (hand-edited data, or a parent deleted first).
+const folderParent = (folder) => {
+  const pid = folder.parentId || null;
+  return pid && Q.fGet.get(pid) ? pid : null;
+};
+const refileMap = (id, folderId) => {
+  const row = Q.mapData.get(id);
+  if (!row) return;
+  let m; try { m = JSON.parse(row.data); } catch { return; }   // unreadable: the column still moves
+  if (folderId) m.folderId = folderId; else delete m.folderId;
+  Q.mapRefile.run(folderId, JSON.stringify(m), id);
+};
+const deleteFolder = (id, deleteMaps) => {
+  const folder = Q.fGet.get(id);
+  if (!folder) return null;
+  return inTransaction(() => {
+    const parent = folderParent(folder);
+    const maps = Q.fMaps.all(id).map(r => r.id);
+    Q.fReparent.run(parent, id);
+    if (deleteMaps) for (const mapId of maps) { Q.del.run(mapId); Q.vDelAll.run(mapId); }
+    else for (const mapId of maps) refileMap(mapId, parent);
+    Q.fDel.run(id);
+    return { moved: deleteMaps ? 0 : maps.length, deleted: deleteMaps ? maps.length : 0 };
+  });
+};
 // The revision named by If-Match ("12", or 12), or null when the request names
 // none - an older client, /api/import, a script - which saves as it always did.
 const ifMatchRev = (req) => {
@@ -305,6 +370,10 @@ const send = (res, code, body, type='application/json', req, entry) => {
 // silently ignored (or throws), and upsert() would then store the literal,
 // which breaks the next list load on the client.
 const isMapBody = (m) => !!m && typeof m === 'object' && !Array.isArray(m);
+// Folder ids are made by the client and used in a URL path, so they are held to
+// the same shape everything else here is: no separators, no traversal.
+const isFolderBody = (f) => !!f && typeof f === 'object' && !Array.isArray(f);
+const folderIdOk = (id) => /^[\w-]{1,64}$/.test(id);
 // Chunks are kept as bytes and decoded once at the end: `str += chunk` decodes
 // each chunk on its own, so any multi-byte character (emoji, Devanagari, CJK)
 // that straddles a chunk boundary came out as two U+FFFD - silent corruption
@@ -504,6 +573,32 @@ const server = http.createServer(async (req, res) => {
       if (cur !== null) return revConflict(res, cur);
       const rev = upsert(m); res.setHeader('ETag', '"' + rev + '"');
       return send(res, 201, { ok: true, id: m.id, rev });
+    }
+
+    if (p === '/api/folders' && req.method === 'GET') return send(res, 200, Q.fAll.all());
+
+    if (p === '/api/folders' && req.method === 'POST') {
+      const f = await readBody(req);
+      if (!isFolderBody(f)) return send(res, 400, { error: 'body must be a JSON object' });
+      if (typeof f.id !== 'string' || !folderIdOk(f.id)) return send(res, 400, { error: 'missing or unusable folder id' });
+      if (f.parentId && f.parentId === f.id) return send(res, 400, { error: 'a folder cannot be filed inside itself' });
+      // A parent that does not exist (deleted on another tab, or a stale view) is
+      // not an error: the folder lands at the top level, which is where it would
+      // be drawn anyway. A folder is never refused for the state of its parent.
+      const parentId = (typeof f.parentId === 'string' && f.parentId && Q.fGet.get(f.parentId)) ? f.parentId : null;
+      const name = (typeof f.name === 'string' && f.name.trim()) ? f.name.trim().slice(0, 200) : 'Folder';
+      const updated = Number.isFinite(f.updated) ? Math.round(f.updated) : Date.now();
+      upsertFolder({ id: f.id, name, parentId, updated });
+      return send(res, 201, { ok: true, id: f.id });
+    }
+
+    const folderMatch = p.match(/^\/api\/folders\/([\w-]+)$/);
+    if (folderMatch) {
+      if (req.method === 'DELETE') {
+        const r = deleteFolder(folderMatch[1], url.searchParams.get('deleteMaps') === '1');
+        if (!r) return send(res, 404, { error: 'not found' });
+        return send(res, 200, { ok: true, ...r });
+      }
     }
 
     if (p === '/api/import' && req.method === 'POST') {

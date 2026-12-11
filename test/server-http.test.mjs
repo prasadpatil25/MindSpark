@@ -492,6 +492,11 @@ describe('self-hosted server - save conflicts', () => {
       const r = await fetch(`http://127.0.0.1:${p}/api/maps/legacy`);
       assert.equal(r.status, 200);
       assert.equal(etag(r), 1);
+      // The folder columns arrive with the same upgrade, so a database made
+      // before folders existed answers the list the way a current one does.
+      const row = (await (await fetch(`http://127.0.0.1:${p}/api/maps`)).json()).find(m => m.id === 'legacy');
+      assert.equal('folderId' in row, true);
+      assert.equal(row.pinned, 0);
     } finally { srv.kill(); await new Promise(r => srv.once('exit', r)); }
   });
 });
@@ -499,6 +504,78 @@ describe('self-hosted server - save conflicts', () => {
 // Each save was up to five statements, each committed and synced on its own in
 // rollback-journal mode. The database now runs in WAL mode and a save is one
 // transaction: the map, its revision and its version history land together.
+// Folders (issue #80). The server has one writer, so deleting a folder does the
+// move the cloud store reaches with a tombstone: maps and child folders move up a
+// level in the same transaction that removes the row. What the client needs from
+// this side is that the list carries `pinned` and `folderId` at all.
+describe('self-hosted server - folders', () => {
+  const folders = async () => (await (await fetch(base + '/api/folders')).json());
+  const mapRows = async () => (await (await fetch(base + '/api/maps')).json());
+
+  test('a folder is created, renamed and filed, and the list carries the parent', async () => {
+    assert.deepEqual(await folders(), [], 'a server that never had folders answers an empty list');
+    assert.equal((await json('POST', '/api/folders', { id: 'fa', name: 'Work' })).status, 201);
+    assert.equal((await json('POST', '/api/folders', { id: 'fb', name: 'Later', parentId: 'fa' })).status, 201);
+    assert.equal((await json('POST', '/api/folders', { id: 'fa', name: 'Work 2026' })).status, 201);
+
+    const rows = await folders();
+    assert.deepEqual(rows.map(f => [f.id, f.name, f.parentId]).sort(), [['fa', 'Work 2026', null], ['fb', 'Later', 'fa']]);
+    assert.ok(rows.every(f => typeof f.updated === 'number'), 'the list is sortable without reading the maps');
+  });
+
+  test('a folder cannot be its own parent, and an id has to be a path segment', async () => {
+    assert.equal((await json('POST', '/api/folders', { id: 'fc', parentId: 'fc' })).status, 400);
+    assert.equal((await json('POST', '/api/folders', { id: '../etc', name: 'x' })).status, 400);
+    assert.equal((await json('POST', '/api/folders', { name: 'no id' })).status, 400);
+    assert.equal((await json('POST', '/api/folders', [])).status, 400);
+  });
+
+  test('a folder naming a parent that does not exist lands at the top level', async () => {
+    assert.equal((await json('POST', '/api/folders', { id: 'fd', name: 'Orphan', parentId: 'gone' })).status, 201);
+    assert.equal((await folders()).find(f => f.id === 'fd').parentId, null);
+  });
+
+  test('the map list carries the folder and the pin, not just the open map', async () => {
+    assert.equal((await json('PUT', '/api/maps/fm1', { title: 'Filed', nodes: {}, pinned: true, folderId: 'fa' })).status, 200);
+    const row = (await mapRows()).find(m => m.id === 'fm1');
+    assert.equal(row.folderId, 'fa');
+    assert.equal(row.pinned, 1, 'only the open map showed its pin before this');
+  });
+
+  test('deleting a folder moves its maps and child folders up one level', async () => {
+    await json('POST', '/api/folders', { id: 'p', name: 'Parent' });
+    await json('POST', '/api/folders', { id: 'c', name: 'Child', parentId: 'p' });
+    await json('PUT', '/api/maps/dm1', { title: 'In C', nodes: {}, folderId: 'c' });
+
+    const r = await json('DELETE', '/api/folders/c');
+    assert.equal(r.status, 200);
+    assert.deepEqual(await r.json(), { ok: true, moved: 1, deleted: 0 });
+
+    assert.equal((await folders()).some(f => f.id === 'c'), false);
+    assert.equal((await folders()).find(f => f.id === 'p').parentId, null);
+    const map = await (await fetch(base + '/api/maps/dm1')).json();
+    assert.equal(map.folderId, 'p', 'the map itself moved, so the column and the map agree');
+  });
+
+  test('deleteMaps takes the maps with it, history included, and nothing else', async () => {
+    await json('POST', '/api/folders', { id: 'q', name: 'Doomed' });
+    await json('PUT', '/api/maps/dq1', { title: 'Gone', nodes: {}, folderId: 'q' });
+    await json('PUT', '/api/maps/dq2', { title: 'Kept', nodes: {}, folderId: 'p' });
+
+    const r = await json('DELETE', '/api/folders/q?deleteMaps=1');
+    assert.deepEqual(await r.json(), { ok: true, moved: 0, deleted: 1 });
+
+    assert.equal((await fetch(base + '/api/maps/dq1')).status, 404);
+    assert.deepEqual(await (await fetch(base + '/api/maps/dq1/versions')).json(), []);
+    assert.equal((await fetch(base + '/api/maps/dq2')).status, 200, 'a map outside the folder is untouched');
+    assert.equal((await folders()).some(f => f.id === 'q'), false);
+  });
+
+  test('deleting a folder that is already gone is a 404, not a silent success', async () => {
+    assert.equal((await json('DELETE', '/api/folders/never-was')).status, 404);
+  });
+});
+
 describe('self-hosted server - storage', () => {
   test('the database is in WAL mode', async () => {
     const { DatabaseSync } = await import('node:sqlite');
