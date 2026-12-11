@@ -6,7 +6,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadFns, loadConst } from './helpers/load-app-fns.mjs';
 import {
-  loadStore, gitlabNet, commits, committed, actionsByPath,
+  loadStore, gitlabNet, net, res, only, b64, commits, committed, actionsByPath,
 } from './helpers/cloudstore-harness.mjs';
 
 const { mergeFolders } = loadFns(['mergeFolders']);
@@ -161,6 +161,136 @@ describe('a map names its folder, and the index copies it', () => {
     const orphans = await CloudStore.orphanMaps();
     assert.deepEqual(orphans.map(o => [o.id, o.folderId]), [['lost', 'f9']]);
   });
+});
+
+// GitHub has no commits endpoint: every mode above is one request per file there,
+// in sequence, with each file carrying the sha it was read at. That path is a
+// different branch of _commitFiles, so it gets its own stub rather than being
+// assumed to follow from the GitLab one.
+describe('the same operations over GitHub, where a write is one file at a time', () => {
+  const REPO = 'https://api.github.com/repos/ada/mindspark-maps';
+  function githubNet(existing = {}) {
+    let n = 0;
+    const shas = {};
+    for (const p of Object.keys(existing)) shas[p] = 'S' + (++n) + '-' + p;
+    const nn = net([
+      [(m, u) => u === 'https://api.github.com/user', () => res(200, { id: 1, login: 'ada' })],
+      [(m, u) => u === REPO, () => res(200, { name: 'mindspark-maps' })],
+      [(m, u) => m === 'GET' && u.startsWith(REPO + '/contents/'),
+        (m, u) => {
+          const path = decodeURIComponent(u.slice((REPO + '/contents/').length).split('?')[0]);
+          if (!(path in existing)) return res(404, {});
+          return res(200, { content: b64(existing[path]), sha: shas[path], encoding: 'base64' });
+        }],
+      [(m, u) => (m === 'PUT' || m === 'POST') && u.startsWith(REPO + '/contents/'),
+        (m, u, body) => {
+          const path = decodeURIComponent(u.slice((REPO + '/contents/').length));
+          if (body.sha && shas[path] && body.sha !== shas[path]) return res(409, { message: 'sha does not match' });
+          if (body.sha && !(path in existing)) return res(404, { message: 'not found' });
+          existing[path] = Buffer.from(body.content, 'base64').toString('utf8');
+          shas[path] = 'S' + (++n) + '-' + path;
+          return res(200, { content: { sha: shas[path] } });
+        }],
+      [(m, u) => m === 'DELETE' && u.startsWith(REPO + '/contents/'),
+        (m, u, body) => {
+          const path = decodeURIComponent(u.slice((REPO + '/contents/').length));
+          if (!(path in existing)) return res(404, {});
+          if (!body.sha) return res(422, { message: 'sha is required to delete a file' });
+          if (body.sha !== shas[path]) return res(409, { message: 'sha does not match' });
+          delete existing[path]; delete shas[path];
+          return res(200, {});
+        }],
+      [(m, u) => u.startsWith(REPO + '/git/trees'), () => res(200, { tree: [] })],
+    ]);
+    return { ...nn, state: { existing, shas } };
+  }
+
+  test('creating a folder is one sha-less PUT, and renaming it carries the sha back', async () => {
+    const { log, fetchImpl, state } = githubNet();
+    const { CloudStore } = loadStore(fetchImpl);
+    await CloudStore.login('ghp_classic', 'github', null);
+    log.length = 0;
+
+    await CloudStore.saveFolder({ id: 'f1', name: 'Work' });
+    let put = only(log, c => c.method === 'PUT' && c.url === REPO + '/contents/_folders.json');
+    assert.equal(put.length, 1);
+    assert.equal('sha' in put[0].body, false, 'a create carries no sha');
+
+    const created = state.shas['_folders.json'];
+    log.length = 0;
+    await CloudStore.saveFolder({ id: 'f1', name: 'Work 2026' });
+    put = only(log, c => c.method === 'PUT' && c.url === REPO + '/contents/_folders.json');
+    assert.equal(put.length, 1);
+    assert.equal(put[0].body.sha, created, 'the sha the previous write returned is used by the next one');
+    assert.equal(JSON.parse(state.existing['_folders.json'])[0].name, 'Work 2026');
+  });
+
+  test('deleting a folder is one PUT and no DELETE at all', async () => {
+    const { log, fetchImpl, state } = githubNet({
+      '_folders.json': JSON.stringify([{ id: 'a', name: 'A', parentId: null, updated: 1 }, { id: 'b', name: 'B', parentId: 'a', updated: 1 }]),
+    });
+    const { CloudStore } = loadStore(fetchImpl);
+    await CloudStore.login('ghp_classic', 'github', null);
+    log.length = 0;
+
+    await CloudStore.removeFolder('b');
+
+    assert.equal(only(log, c => c.method === 'DELETE').length, 0, 'no map file is touched');
+    const put = only(log, c => c.method === 'PUT' && c.url === REPO + '/contents/_folders.json');
+    assert.equal(put.length, 1);
+    const rows = JSON.parse(state.existing['_folders.json']);
+    assert.equal(rows.find(r => r.id === 'b').parentId, 'a');
+    assert.ok(rows.find(r => r.id === 'b').deletedAt > 0);
+  });
+
+  test('deleting its maps sends a DELETE for each file, recovering the sha it never read', async () => {
+    const { log, fetchImpl, state } = githubNet({
+      '_folders.json': JSON.stringify([{ id: 'a', name: 'A', parentId: null, updated: 1 }]),
+      '_index.json': JSON.stringify([{ id: 'm1', title: 'One', updated: 2, folderId: 'a' }]),
+      'maps/m1.json': JSON.stringify({ id: 'm1', title: 'One', folderId: 'a' }),
+    });
+    const { CloudStore } = loadStore(fetchImpl);
+    await CloudStore.login('ghp_classic', 'github', null);
+    log.length = 0;
+
+    assert.equal(await CloudStore.removeFolder('a', { deleteMaps: true }), 1);
+
+    // The map was never opened in this tab, so its sha is unknown: the first
+    // DELETE goes out without one, GitHub refuses it, and the recovery read fills
+    // the sha in. That is the same path a single map delete already takes.
+    const deletes = only(log, c => c.method === 'DELETE' && c.url === REPO + '/contents/maps/m1.json');
+    assert.equal(deletes.length, 2, 'refused once without a sha, then sent with one');
+    assert.equal(deletes[0].body.sha, null, 'the first attempt has no sha to send');
+    assert.ok(deletes[1].body.sha);
+    assert.equal('maps/m1.json' in state.existing, false);
+    assert.deepEqual(JSON.parse(state.existing['_deleted.json']), ['m1']);
+    assert.deepEqual(JSON.parse(state.existing['_index.json']), []);
+    assert.ok(JSON.parse(state.existing['_folders.json'])[0].deletedAt > 0);
+  });
+
+  test('a map save files it in the index over GitHub too', async () => {
+    const { log, fetchImpl, state } = githubNet({ '_index.json': '[]' });
+    const { CloudStore } = loadStore(fetchImpl);
+    await CloudStore.login('ghp_classic', 'github', null);
+    log.length = 0;
+
+    await CloudStore.save({ id: 'm1', title: 'Mine', folderId: 'f1' });
+
+    assert.deepEqual(Object.keys(actionsOf(log)).sort(), ['_index.json', 'maps/m1.json']);
+    assert.equal(JSON.parse(state.existing['_index.json'])[0].folderId, 'f1');
+  });
+
+  // The GitHub path writes one file per action, so "which files did this operation
+  // touch" is read off the request log rather than a commit body.
+  function actionsOf(log) {
+    const out = {};
+    for (const c of log) {
+      if (!c.url.startsWith(REPO + '/contents/')) continue;
+      if (c.method === 'GET') continue;
+      out[decodeURIComponent(c.url.slice((REPO + '/contents/').length))] = c.method;
+    }
+    return out;
+  }
 });
 
 describe('ServerStore - the same three calls, against the server API', () => {
