@@ -61,7 +61,7 @@ describe('the studio hatch sways on the shared look canvas', () => {
 
   test('wired like the other animated looks', () => {
     assert.match(APP, /studio:\['studio-layer'\]/);
-    assert.match(APP, /'studio-layer': \{ canvasClass:'studio-layer-canvas', colorVar:'--ink', draw:_drawStudio \}/);
+    assert.match(APP, /'studio-layer': \{ canvasClass:'studio-layer-canvas', colorVar:'--ink', draw:_drawStudio, fps:\d+ \}/);
     assert.match(CSS, /:root\[data-look="studio"\] \.studio-layer\{display:block;\}/);
   });
 

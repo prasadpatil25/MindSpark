@@ -28,7 +28,8 @@ before(async () => {
   dir = mkdtempSync(join(tmpdir(), 'mindspark-test-'));
   port = 30000 + Math.floor(Math.random() * 20000);
   base = `http://127.0.0.1:${port}`;
-  const env = { ...process.env, PORT: String(port), DB_PATH: join(dir, 'test.db'), MAX_BODY_MB: '1' };
+  // A one-second version window, so the history tests can let it pass.
+  const env = { ...process.env, PORT: String(port), DB_PATH: join(dir, 'test.db'), MAX_BODY_MB: '1', VERSION_WINDOW_SECONDS: '1' };
   for (const k of ['HOST', 'ACCESS_TOKEN', 'ALLOWED_HOSTS', 'IMPORT_TOKEN']) delete env[k];
   proc = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(ROOT, 'server.js')], {
     env, stdio: ['ignore', 'pipe', 'pipe'],
@@ -259,23 +260,56 @@ describe('self-hosted server - startup', () => {
 // newest version now refine it; a later save starts a new one.
 describe('self-hosted server - version history', () => {
   const put = (id, updated, text) => json('PUT', '/api/maps/' + id, { title: 'V', updated, nodes: { r: { id: 'r', text } } });
-  const versions = async id => (await (await fetch(base + '/api/maps/' + id + '/versions')).json()).length;
-  test('saves inside a minute share one version, holding the latest content', async () => {
-    const t0 = 1_700_000_000_000;
+  const list = async id => (await (await fetch(base + '/api/maps/' + id + '/versions')).json());
+  const versions = async id => (await list(id)).length;
+  const windowPasses = () => new Promise(r => setTimeout(r, 1100));   // VERSION_WINDOW_SECONDS=1 above
+  test('saves inside the window share one version, holding the latest content', async () => {
+    const t0 = Date.now();
     await put('vh1', t0, 'one');
     await put('vh1', t0 + 10_000, 'two');
     await put('vh1', t0 + 20_000, 'three');
     assert.equal(await versions('vh1'), 1);
-    const list = await (await fetch(base + '/api/maps/vh1/versions')).json();
-    const v = await (await fetch(base + '/api/maps/vh1/versions/' + list[0].ts)).json();
+    const v = await (await fetch(base + '/api/maps/vh1/versions/' + (await list('vh1'))[0].ts)).json();
     assert.equal(v.nodes.r.text, 'three');
   });
-  test('a save a minute or more later starts a new version', async () => {
-    const t0 = 1_700_000_000_000;
-    await put('vh2', t0, 'one');
-    await put('vh2', t0 + 61_000, 'two');
-    await put('vh2', t0 + 125_000, 'three');
+  test('a save after the window starts a new version', async () => {
+    await put('vh2', Date.now(), 'one');
+    await windowPasses();
+    await put('vh2', Date.now(), 'two');
+    await windowPasses();
+    await put('vh2', Date.now(), 'three');
     assert.equal(await versions('vh2'), 3);
+  });
+  // Versions used to be stamped with the client's `updated`. After one save
+  // from a device whose clock ran an hour ahead, every save from a correct
+  // device looked older than that version, kept refining it, and history
+  // stopped growing for that hour (#87).
+  test('a device with a fast clock does not freeze the history of the others', async () => {
+    const before = Date.now();
+    await put('vh3', before + 3_600_000, 'from the fast device');
+    await windowPasses();
+    await put('vh3', Date.now(), 'from a correct device');
+    await windowPasses();
+    await put('vh3', Date.now(), 'and again');
+    const l = await list('vh3');
+    assert.equal(l.length, 3);
+    for (const { ts } of l) assert.ok(ts >= before && ts <= Date.now(), 'stamped by the server, not the client: ' + ts);
+    const newest = await (await fetch(base + '/api/maps/vh3/versions/' + l[0].ts)).json();
+    assert.equal(newest.nodes.r.text, 'and again');
+  });
+  test('a version an older server stamped in the future is left alone, not refined', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    await put('vh4', Date.now(), 'one');
+    const future = Date.now() + 3_600_000;
+    const db = new DatabaseSync(join(dir, 'test.db'));
+    try { db.prepare('INSERT INTO map_versions (id,ts,data) VALUES (?,?,?)').run('vh4', future, '{"legacy":true}'); }
+    finally { db.close(); }
+    await windowPasses();
+    await put('vh4', Date.now(), 'two');
+    const l = await list('vh4');
+    assert.equal(l.length, 3, 'a new version, beside the future-dated one');
+    const legacy = await (await fetch(base + '/api/maps/vh4/versions/' + future)).json();
+    assert.deepEqual(legacy, { legacy: true });
   });
 });
 

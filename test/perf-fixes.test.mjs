@@ -34,13 +34,13 @@ describe('node signatures do not carry image data', () => {
 
 describe('cross-map search reads each map once per version', () => {
   function harness(maps) {
-    const gets = [];
+    const gets = []; const getOpts = [];
     const Store = { list: async () => maps.map(m => ({ id: m.id, title: m.title, updated: m.updated })),
-      get: async id => { gets.push(id); return JSON.parse(JSON.stringify(maps.find(m => m.id === id))); } };
+      get: async (id, opts) => { gets.push(id); getOpts.push(opts); return JSON.parse(JSON.stringify(maps.find(m => m.id === id))); } };
     const { searchAllMaps } = loadFns(['searchAllMaps', '_searchRows'], {
       Store, map: null, _searchCache: new Map(), nodeTextPlain: t => String(t),
     });
-    return { searchAllMaps, gets };
+    return { searchAllMaps, gets, getOpts };
   }
   const maps = [
     { id: 'm1', title: 'One', updated: 1, nodes: { a: { id: 'a', text: 'apple pie' } } },
@@ -54,6 +54,18 @@ describe('cross-map search reads each map once per version', () => {
     const r2 = await h.searchAllMaps('banana');
     assert.equal(r2.length, 1);
     assert.equal(h.gets.length, 2, 'no map was downloaded again');
+  });
+  // A search reads maps only to look in them. Each read used to refresh the
+  // map's local backup, writing every map into localStorage (#90).
+  test('a search asks the store for a read that writes no backup', async () => {
+    const h = harness(maps);
+    await h.searchAllMaps('apple');
+    assert.deepEqual(h.getOpts, [{ backup: false }, { backup: false }]);
+  });
+  test('matching ignores case and the snippet keeps the original text', async () => {
+    const h = harness([{ id: 'm9', title: 'Nine', updated: 1, nodes: { a: { id: 'a', text: 'Big APPLE Day' } } }]);
+    const [r] = await h.searchAllMaps('apple');
+    assert.match(r.snippet, /Big APPLE Day/);
   });
   test('a map whose updated stamp moved is read again', async () => {
     const h = harness(maps);
@@ -104,6 +116,18 @@ describe('an autosave rewrites the cloud index only when it changes', () => {
     await CloudStore.save({ id: 'm1', title: 'T' });
     await CloudStore.save({ id: 'm1', title: 'Renamed' });
     assert.equal(JSON.parse(gh.files['_index.json'].text)[0].title, 'Renamed');
+  });
+  test('a read with backup:false leaves the local backups alone; an ordinary read still refreshes one', async () => {
+    const gh = github();
+    const store = new Map();
+    const { CloudStore } = loadStore(gh.fetchImpl, store);
+    await CloudStore.login('ghp_x', 'github', null);
+    gh.files['maps/m7.json'] = { text: JSON.stringify({ id: 'm7', title: 'Seven' }), sha: 'x7' };
+    store.delete('mindspark:backup:m7');
+    assert.equal((await CloudStore.get('m7', { backup: false })).title, 'Seven');
+    assert.equal(store.has('mindspark:backup:m7'), false);
+    await CloudStore.get('m7');
+    assert.equal(store.has('mindspark:backup:m7'), true);
   });
 });
 

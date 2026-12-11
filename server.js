@@ -16,6 +16,8 @@
  *   DB_PATH       – SQLite database file (default ./data/mindspark.db)
  *   PUBLIC        – static files dir     (default ./public)
  *   MAX_BODY_MB   – largest map a save may send, in MB (default 32)
+ *   VERSION_WINDOW_SECONDS – saves this close together refine one history
+ *                   version instead of adding one (default 60)
  *   ACCESS_TOKEN  – require this token: open /?token=<it> once per browser
  *                   (sets a cookie), or send "Authorization: Bearer <it>"
  *   ALLOWED_HOSTS – extra host names this server answers to, comma-separated,
@@ -90,7 +92,7 @@ const Q = {
   update: db.prepare('UPDATE maps SET title=?, color=?, data=?, updated=?, rev=rev+1 WHERE id=?'),
   del:    db.prepare('DELETE FROM maps WHERE id = ?'),
   // version history
-  vLatest: db.prepare('SELECT ts, data FROM map_versions WHERE id = ? ORDER BY ts DESC LIMIT 1'),
+  vLatest: db.prepare('SELECT ts, data FROM map_versions WHERE id = ? AND ts <= ? ORDER BY ts DESC LIMIT 1'),
   vUpdate: db.prepare('UPDATE map_versions SET data = ? WHERE id = ? AND ts = ?'),
   vInsert: db.prepare('INSERT OR REPLACE INTO map_versions (id,ts,data) VALUES (?,?,?)'),
   vList:   db.prepare('SELECT ts FROM map_versions WHERE id = ? ORDER BY ts DESC LIMIT 100'),
@@ -118,12 +120,18 @@ const upsert = (m) => inTransaction(() => {
   // version refine that version instead of adding one: autosave runs after every
   // 0.6s pause in editing, so a version per save let the 50-version cap cover only
   // the last few minutes - and wrote a full copy of the map (images included) each time.
-  const last = Q.vLatest.get(m.id);
+  // Versions are stamped with this server's clock, not the client's `updated`:
+  // after one save from a device whose clock ran ahead, every save from a
+  // correct one looked less than a minute newer than that future-dated version,
+  // so it kept refining it and history stopped growing until the clock caught
+  // up. Versions stamped in the future by older servers are left alone.
+  const now = Date.now();
+  const last = Q.vLatest.get(m.id, now);
   if (!last || last.data !== data) {
-    if (last && updated - last.ts < VERSION_WINDOW_MS) {
+    if (last && now - last.ts < VERSION_WINDOW_MS) {
       Q.vUpdate.run(data, m.id, last.ts);
     } else {
-      Q.vInsert.run(m.id, updated, data);
+      Q.vInsert.run(m.id, now, data);
       Q.vDelOld.run(m.id, m.id);
     }
   }
@@ -149,7 +157,8 @@ const revConflict = (res, rev) => {
   res.setHeader('ETag', '"' + rev + '"');
   return send(res, 409, { error: 'conflict', rev });
 };
-const VERSION_WINDOW_MS = 60 * 1000;
+const VERSION_WINDOW_S = Number(process.env.VERSION_WINDOW_SECONDS);
+const VERSION_WINDOW_MS = (process.env.VERSION_WINDOW_SECONDS && VERSION_WINDOW_S >= 0 ? VERSION_WINDOW_S : 60) * 1000;
 
 // ---- map import (GPT integration) ---------------------------------------
 const uid = () => Math.random().toString(36).slice(2, 9);

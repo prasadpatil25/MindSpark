@@ -40,7 +40,7 @@ describe('forge adapters', () => {
       // Every URL and every response shape CloudStore needs now comes from
       // here. A forge missing one of these fails at load rather than at the
       // first save on someone else's account.
-      for (const fn of ['repoUrl', 'createRepoBody', 'contentsUrl', 'writeUrl', 'treeUrl', 'treeFiles',
+      for (const fn of ['repoUrl', 'createRepoBody', 'contentsUrl', 'writeUrl', 'treeUrl', 'treeNextUrl', 'treeFiles',
                         'commitsUrl', 'parseCommits', 'normalizeUser', 'defaultBranch', 'writeBody',
                         'deleteBody', 'readVersion', 'writeVersion', 'isInlined', 'blobSources']) {
         assert.equal(typeof f[fn], 'function', `${key}.${fn} must be a function`);
@@ -193,6 +193,13 @@ describe('forge adapters', () => {
       'https://gitlab.com/api/v4/projects/ada%2Fmindspark-maps/repository/files/maps%2Fx.json');
     // Listing is a different endpoint entirely - not the file endpoint.
     assert.ok(gl.treeUrl(r, 'maps').includes('/repository/tree?path=maps&ref=main'));
+    // Pages: X-Next-Page names the next one, and is empty on the last.
+    const page = n => ({ headers: { get: k => (k === 'X-Next-Page' ? n : null) } });
+    const first = gl.treeUrl(r, 'maps');
+    assert.equal(gl.treeNextUrl(first, page('2')), first + '&page=2');
+    assert.equal(gl.treeNextUrl(first + '&page=2', page('3')), first + '&page=3');
+    assert.equal(gl.treeNextUrl(first + '&page=3', page('')), null);
+    assert.equal(FORGES.github.treeNextUrl(), null, 'GitHub lists a folder in one answer');
     assert.ok(gl.commitsUrl(r, 'maps/x.json', 50).includes('per_page=50'));
     assert.ok(gl.commitsUrl(r, 'maps/x.json', 50).includes('ref_name=main'));
 
