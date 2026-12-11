@@ -144,10 +144,17 @@ const ServerStore = {
       body:JSON.stringify({id:folder.id, name:folder.name, parentId:folder.parentId || null, updated:Date.now()})});
     return folder;
   },
-  // Returns how many maps went with it (0 unless `deleteMaps`).
+  // Returns how many maps went with it (0 unless `deleteMaps`). A folder another
+  // tab already deleted is not an error here either, so both stores answer the
+  // same thing to the same click.
   async removeFolder(id, opts={}){
-    const r=await this._j('api/folders/'+encodeURIComponent(id)+(opts.deleteMaps ? '?deleteMaps=1' : ''),{method:'DELETE'});
-    return (r && r.deleted) || 0;
+    try{
+      const r=await this._j('api/folders/'+encodeURIComponent(id)+(opts.deleteMaps ? '?deleteMaps=1' : ''),{method:'DELETE'});
+      return (r && r.deleted) || 0;
+    }catch(e){
+      if(e && e.status===404) return 0;
+      throw e;
+    }
   },
   // Version history (SQLite-backed snapshots)
   async history(id){ try{ return await this._j('api/maps/'+id+'/versions'); }catch(e){ return []; } },

@@ -341,6 +341,13 @@ describe('ServerStore - the same three calls, against the server API', () => {
     assert.equal(await taking.removeFolder('f1', { deleteMaps: true }), 2);
     assert.equal(takingCalls[0].url, '/api/folders/f1?deleteMaps=1');
   });
+
+  test('a folder another tab already deleted is not an error, as in cloud mode', async () => {
+    const { ServerStore } = harness(() => [404, { error: 'not found' }]);
+    assert.equal(await ServerStore.removeFolder('gone'), 0);
+    const { ServerStore: failing } = harness(() => [500, { error: 'boom' }]);
+    await assert.rejects(failing.removeFolder('f1'), /500/, 'a real failure still surfaces');
+  });
 });
 
 describe('signed in, the store holds what the repo holds', () => {
