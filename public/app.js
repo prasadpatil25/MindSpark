@@ -986,24 +986,25 @@ const CloudStore = {
     try{ json=await res.clone().json(); }catch(e){}
     this.branch=this.forge.defaultBranch(json);
   },
-  // Raw read of _index.json (updates indexSha). Returns [] on 404 or parse error.
-  async _fetchIndexRaw(){
-    const r=await this._fetch(this.forge.contentsUrl(this._ref(), '_index.json'));
-    if(r.status===404){ this.indexSha=null; return []; }
-    if(!r.ok) throw new Error('Could not load index (HTTP '+r.status+')');
-    const data=await r.json(); this.indexSha=this.forge.readVersion(data);
+  // One read for every merged file: its rows, and its lock token recorded through
+  // MERGED_FILES so a writer names the version it read. A 404 and unparseable
+  // content both read as "empty": every repo written before a file existed has no
+  // such file, and a damaged one must not stop the list from loading.
+  async _readMergedFile(path){
+    const r=await this._fetch(this.forge.contentsUrl(this._ref(), path));
+    if(r.status===404){ this._setVersion(path, null); return []; }
+    if(!r.ok) throw new Error('Could not load '+path+' (HTTP '+r.status+')');
+    const data=await r.json(); this._setVersion(path, this.forge.readVersion(data));
     try{ const a=JSON.parse(this._decode(data.content)); return Array.isArray(a)?a:[]; }catch(e){ return []; }
   },
+  async _fetchIndexRaw(){ return this._readMergedFile('_index.json'); },
   async _loadIndex(){ this.index=await this._fetchIndexRaw(); },
   // Tombstones: ids of maps the user explicitly deleted. Persisted so a lingering
   // map file (e.g. a delete whose file-removal failed) is never resurrected.
+  // An unreadable list clears them rather than half-applying one.
   async _loadDeleted(){
-    try{
-      const r=await this._fetch(this.forge.contentsUrl(this._ref(), '_deleted.json'));
-      if(!r.ok){ this.deleted=[]; this.deletedSha=null; return; }
-      const data=await r.json(); this.deletedSha=this.forge.readVersion(data);
-      const a=JSON.parse(this._decode(data.content)); this.deleted=Array.isArray(a)?a:[];
-    }catch(e){ this.deleted=[]; this.deletedSha=null; }
+    try{ this.deleted=await this._readMergedFile('_deleted.json'); }
+    catch(e){ this.deleted=[]; this.deletedSha=null; }
   },
   // Tombstones merge by union: an id deleted anywhere stays deleted everywhere.
   async _mergedDeleted(){
@@ -1011,15 +1012,7 @@ const CloudStore = {
     await this._loadDeleted();
     for(const id of mine) if(!this.deleted.includes(id)) this.deleted.push(id);
   },
-  // Folders are read as a whole file, like the index. A missing one is not an
-  // error: every map list written before folders existed has no such file.
-  async _fetchFoldersRaw(){
-    const r=await this._fetch(this.forge.contentsUrl(this._ref(), '_folders.json'));
-    if(r.status===404){ this.foldersSha=null; return []; }
-    if(!r.ok) throw new Error('Could not load folders (HTTP '+r.status+')');
-    const data=await r.json(); this.foldersSha=this.forge.readVersion(data);
-    try{ const a=JSON.parse(this._decode(data.content)); return Array.isArray(a)?a:[]; }catch(e){ return []; }
-  },
+  async _fetchFoldersRaw(){ return this._readMergedFile('_folders.json'); },
   async _loadFolders(){ this.folders=await this._fetchFoldersRaw(); },
   // Two devices renaming or deleting folders: re-read and merge, so neither one's
   // write can drop the other's (mergeFolders decides who wins).
