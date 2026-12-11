@@ -473,6 +473,33 @@ function cspConnectSrc(){
   const m=(el.getAttribute('content')||'').match(/connect-src ([^;]+)/);
   return m ? m[1].trim().split(/\s+/) : null;
 }
+// Why a browser refused a request. A no-cors fetch settles whenever any
+// response comes back, and rejects only when none did, which is the one
+// browser-level difference between "this origin may not read the answer" (CORS)
+// and "this origin cannot reach the host at all" (DNS, firewall, VPN, proxy).
+// The timeout is not cosmetic: behind a firewall that drops packets silently the
+// /user request has already waited out the browser's connection timeout, and an
+// uncapped probe would make the user wait that long a second time. A probe that
+// times out reads as "no connection", which is the right answer for that case.
+async function forgeHostResponds(url, timeoutMs=5000){
+  try{ await fetch(url, {mode:'no-cors', cache:'no-store', signal: AbortSignal.timeout(timeoutMs)}); return true; }
+  catch(e){ return false; }
+}
+// The error for a sign-in request that produced no readable answer. The two
+// causes need different fixes, so they never share one sentence: `answered`
+// says the host replied and the page may not read it. Only the no-connection
+// branch appends a forge's `unreachableHint`, which is advice for whoever runs
+// the deployment rather than for every reader. No forge carries one today: the
+// only setting it could name arrives with the API proxy.
+function signInFailure(forge, host, origin, answered){
+  if(answered){
+    return new Error(host+' answered, but the browser would not let this page read the response: that host does not send CORS headers allowing '+origin+'. '
+      + 'A self-hosted instance needs CORS enabled in its own settings. GitHub allows every origin, so there a proxy or a header rewrite between the two is the usual cause.');
+  }
+  return new Error('The browser could not open a connection to '+host+' at all. That is DNS, a firewall, a VPN or a blocking proxy, not a MindSpark setting.'
+    + (forge && forge.unreachableHint ? ' '+forge.unreachableHint : ''));
+}
+
 function cspAllowsInstance(instance){
   let origin; try{ origin=new URL(instance).origin; }catch(e){ return false; }
   const list=cspConnectSrc();
@@ -647,7 +674,12 @@ const CloudStore = {
     let r;
     try{ r=await this._fetch(this._api('/user'),{},t); }
     catch(e){
-      throw new Error('Could not reach '+(this.instance||this.forge.label)+'. Check the address, that the instance is reachable from this browser, and that it allows cross-origin API requests from '+location.origin+'.');
+      // Never swallowed: this is the failure that stops a sign-in, so the cause
+      // goes to the console even though the overlay gets the readable version.
+      console.warn('Could not reach '+this.forge.label+':', e && e.message ? e.message : e);
+      let host=this.instance||this.forge.label, probe='';
+      try{ probe=this._api('/'); host=new URL(probe).host; }catch(_){}
+      throw signInFailure(this.forge, host, location.origin, probe ? await forgeHostResponds(probe) : false);
     }
     if(!r.ok) throw new Error('Invalid '+this.forge.label+' token (HTTP '+r.status+')');
     const u=await r.json();
