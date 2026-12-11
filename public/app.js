@@ -1373,6 +1373,22 @@ const CloudStore = {
     if(indexDue) this._idxStamp[map.id]=entry.updated;
     this._backupSynced(map.id);                    // the forge has it now: the backup is only a cache again
   },
+  // The actions that make a set of maps gone: their files, the tombstone list and
+  // the index, built together so a single delete and a folder delete cannot
+  // disagree about what "gone" means. A never-opened map has no cached version, so
+  // its delete goes out unlocked; a file the retry shows does not exist is dropped
+  // from the batch instead of failing it. `fresh` is that retry snapshot.
+  _deletionActions(ids, fresh){
+    const acts=[];
+    for(const id of ids){
+      const path=`maps/${id}.json`;
+      if(fresh && fresh[path] && !fresh[path].exists) continue;
+      acts.push({action:'delete', path, version:this._versionOf(path)||null});
+    }
+    acts.push(this._action('_deleted.json', JSON.stringify(this.deleted)));
+    acts.push(this._action('_index.json', JSON.stringify(this.index)));
+    return acts;
+  },
   async remove(id){
     const path=`maps/${id}.json`;
     // Nothing is forgotten locally until the forge has agreed: a delete that
@@ -1384,23 +1400,48 @@ const CloudStore = {
     try{
       await this._mergedIndex();
       await this._mergedDeleted();
-      // File removal, tombstone and index in one commit. A never-opened map has
-      // no cached version: the delete goes out unlocked, and if the file turns
-      // out not to exist the retry simply drops that action.
-      await this._commitMerged(`MindSpark: delete ${path}`, (fresh)=>{
-        const acts=[];
-        const gone = fresh && fresh[path] && !fresh[path].exists;
-        if(!gone) acts.push({action:'delete', path, version:this._versionOf(path)||null});
-        acts.push(this._action('_deleted.json', JSON.stringify(this.deleted)));
-        acts.push(this._action('_index.json', JSON.stringify(this.index)));
-        return acts;
-      }, null);
+      // File removal, tombstone and index in one commit.
+      await this._commitMerged(`MindSpark: delete ${path}`, (fresh)=>this._deletionActions([id], fresh), null);
     }catch(e){
       this.index=prevIndex; this.deleted=prevDeleted;
       throw e;
     }
     delete this.shas[id];
     this._dropBackup(id);
+  },
+  // Delete a folder. By default this writes ONE file and nothing else: the row
+  // becomes a tombstone that keeps its `parentId`, and folderTree() shows the
+  // maps still filed under it in the folder above. That is the same result as
+  // moving each map, with none of the risk: no map file is read or rewritten, so
+  // a folder holding a hundred maps is one commit and cannot be left half-moved,
+  // and child folders rise the same way.
+  //
+  // `deleteMaps` is the explicit choice to take the maps with it. Only the maps
+  // filed directly in this folder: a child folder is not being deleted, so its
+  // maps go with it to the parent. They go through the same tombstones a single
+  // delete writes, in the same commit.
+  async removeFolder(id, opts={}){
+    const folder=this.folders.find(f=>f.id===id && !f.deletedAt);
+    if(!folder) return 0;
+    const taking=opts.deleteMaps ? this.index.filter(m=>m.folderId===id).map(m=>m.id) : [];
+    const gone=new Set(taking);
+    const prevFolders=this.folders, prevIndex=this.index, prevDeleted=this.deleted;
+    const now=Date.now();
+    this.folders=this.folders.map(f=>f.id===id ? {...f, updated:now, deletedAt:now} : f);
+    this.index=this.index.filter(m=>!gone.has(m.id));
+    this.deleted=[...new Set([...this.deleted, ...taking])];
+    try{
+      await this._mergedFolders();
+      if(taking.length){ await this._mergedIndex(); await this._mergedDeleted(); }
+      await this._commitMerged(`MindSpark: delete folder ${id}`, (fresh)=>
+        (taking.length ? this._deletionActions(taking, fresh) : [])
+          .concat([this._action('_folders.json', JSON.stringify(this.folders))]), null);
+    }catch(e){
+      this.folders=prevFolders; this.index=prevIndex; this.deleted=prevDeleted;
+      throw e;
+    }
+    for(const mapId of taking){ delete this.shas[mapId]; this._dropBackup(mapId); }
+    return taking.length;
   },
   // Version history = the forge's commit history for the map's JSON file.
   async history(id){
