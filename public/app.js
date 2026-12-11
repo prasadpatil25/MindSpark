@@ -579,6 +579,64 @@ function mergeFolders(mine, theirs){
   }
   return [...byId.values()];
 }
+// A list of maps for the sidebar: pinned first, then most recently updated.
+function mapOrder(a,b){ return (b.pinned?1:0)-(a.pinned?1:0) || (b.updated||0)-(a.updated||0); }
+// How many levels the sidebar nests, counting a folder at the top as level 1.
+// Ten is already more than a map list can show without becoming a maze, and
+// nobody builds one on purpose.
+const MAX_FOLDER_DEPTH = 10;
+// The tree the sidebar draws. Two situations can only be seen here, because they
+// are the result of two writers disagreeing and no write can prevent them: a map
+// filed into a folder that has since been deleted, and a parent chain that cannot
+// be walked (two devices each moved one folder inside the other, or nesting past
+// MAX_FOLDER_DEPTH). Both fall back to the nearest live folder above them, and to
+// the top level when there is none, so a map is never hidden because its folder
+// went away. Returns { folders, maps }: the top-level folders, and the maps filed
+// in none. Children are sorted here so every caller draws the same order.
+function folderTree(folders, maps){
+  const all=new Map((folders||[]).filter(f=>f && f.id).map(f=>[f.id, f]));
+  const live=new Map([...all].filter(([,f])=>!f.deletedAt));
+  // The nearest live folder above `id`. The walk continues to the top even after
+  // one is found: a loop further up still means no link in this chain can be
+  // trusted, and trusting the first live link would put two folders inside each
+  // other. Null also covers "too deep" and "reaches the top".
+  const liveAbove=id=>{
+    const seen=new Set([id]);
+    let cur=(all.get(id)||{}).parentId, levels=0, nearest=null;
+    while(cur!=null){
+      if(seen.has(cur)) return null;
+      seen.add(cur);
+      if(live.has(cur)){
+        // `levels` is this folder's own nesting depth, so the limit is read off
+        // the ancestors that are actually drawn, not off deleted ids in between.
+        if(++levels >= MAX_FOLDER_DEPTH) return null;
+        if(!nearest) nearest=cur;
+      }
+      cur=(all.get(cur)||{}).parentId;
+    }
+    return nearest;
+  };
+  const nodes=new Map();
+  for(const f of live.values()) nodes.set(f.id, { id:f.id, name:f.name||'Folder', updated:f.updated||0, children:[], maps:[] });
+  const roots=[];
+  for(const node of nodes.values()){
+    const parentId=liveAbove(node.id);
+    if(parentId) nodes.get(parentId).children.push(node); else roots.push(node);
+  }
+  // A map's `folderId` may name a folder that is gone. liveAbove() is the same
+  // resolution the folders use, so one broken chain cannot separate a map from
+  // the folder it was filed in.
+  const loose=[];
+  for(const m of (maps||[])){
+    if(!m || !m.id) continue;
+    const target = m.folderId ? (live.has(m.folderId) ? m.folderId : liveAbove(m.folderId)) : null;
+    if(target) nodes.get(target).maps.push(m); else loose.push(m);
+  }
+  const byName=(a,b)=> String(a.name||'').toLowerCase().localeCompare(String(b.name||'').toLowerCase()) || String(a.id).localeCompare(String(b.id));
+  for(const node of nodes.values()){ node.children.sort(byName); node.maps.sort(mapOrder); }
+  roots.sort(byName); loose.sort(mapOrder);
+  return { folders:roots, maps:loose };
+}
 // The files the store writes by read-merge-write, one row each: `version` names
 // the field holding that file's lock token, `merge(store)` folds in what the
 // forge holds now that we know our copy was stale. A table, because three places
