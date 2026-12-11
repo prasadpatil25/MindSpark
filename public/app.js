@@ -555,6 +555,17 @@ const REFRESH_RACE_MS=1500;
 // Pages of a folder listing read at most (CloudStore._listMapFiles): 100 x 100
 // map files, and a stop should a forge keep naming a next page.
 const TREE_PAGE_LIMIT=100;
+// The files the store writes by read-merge-write, one row each: `version` names
+// the field holding that file's lock token, `merge(store)` folds in what the
+// forge holds now that we know our copy was stale. A table, because three places
+// care (`_versionOf`, `_setVersion`, and the retry inside `_commitMerged`) and
+// each used to keep its own `if(path==='_index.json')`. A new merged file is a
+// row here and no new branch anywhere. The retry merges in this order, which is
+// what makes a batch that touches several of them deterministic.
+const MERGED_FILES = {
+  '_index.json':   { version:'indexSha',   merge: store => store._mergedIndex() },
+  '_deleted.json': { version:'deletedSha', merge: store => store._mergedDeleted() }
+};
 const CloudStore = {
   token:null, user:null, repo:DEFAULT_REPO,
   // Namespace of the target project; null means the signed-in account. Set
@@ -896,15 +907,15 @@ const CloudStore = {
   },
   // ---- versions ------------------------------------------------------------
   // One lock token per path, kept in the fields the rest of the store already
-  // reads (shas per map, indexSha, deletedSha).
+  // reads (shas per map, and the MERGED_FILES row's field per merged file).
   _versionOf(path){
-    if(path==='_index.json') return this.indexSha;
-    if(path==='_deleted.json') return this.deletedSha;
+    const merged=MERGED_FILES[path];
+    if(merged) return this[merged.version];
     const m=/^maps\/(.+)\.json$/.exec(path); return m ? this.shas[m[1]] : null;
   },
   _setVersion(path, v){
-    if(path==='_index.json'){ this.indexSha=v; return; }
-    if(path==='_deleted.json'){ this.deletedSha=v; return; }
+    const merged=MERGED_FILES[path];
+    if(merged){ this[merged.version]=v; return; }
     const m=/^maps\/(.+)\.json$/.exec(path); if(!m) return;
     if(v==null) delete this.shas[m[1]]; else this.shas[m[1]]=v;
   },
@@ -975,8 +986,8 @@ const CloudStore = {
         const ce=new Error('This map was changed elsewhere - reload it to see those changes, or keep editing and your next save will overwrite them.');
         ce.conflict=true; throw ce;
       }
-      if(first.some(a=>a.path==='_index.json')) await this._mergedIndex();
-      if(first.some(a=>a.path==='_deleted.json')) await this._mergedDeleted();
+      const touched=new Set(first.map(a=>a.path));
+      for(const path of Object.keys(MERGED_FILES)) if(touched.has(path)) await MERGED_FILES[path].merge(this);
       await this._commitFiles(message, build(fresh), guarded);
     }
   },
