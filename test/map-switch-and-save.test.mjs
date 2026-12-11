@@ -95,8 +95,10 @@ describe('server mode refuses to overwrite a change made elsewhere', () => {
       return { ok: status < 400, status, headers: { get: k => (k.toLowerCase() === 'etag' ? etag : null) },
                json: async () => body };
     };
+    const Blob = class { constructor(p) { this.size = p.join('').length; } };
+    const { fitsKeepalive } = loadFns(['fitsKeepalive'], { Blob });
     const ServerStore = loadConst('ServerStore', {
-      fetch, appUrl: u => '/' + u, Blob: class { constructor(p) { this.size = p.join('').length; } },
+      fetch, appUrl: u => '/' + u, Blob, fitsKeepalive,
       serverTooLargeError: () => Object.assign(new Error('too large'), { tooLarge: true }),
     });
     return { ServerStore, calls };

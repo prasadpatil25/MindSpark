@@ -42,6 +42,14 @@
 // already relative; these were the only absolute ones, and they made such an
 // instance boot in cloud mode with a working backend underneath.
 const appUrl = path => new URL(path, document.baseURI).href;
+// Whether a request body may be sent keepalive, so it finishes after the page
+// has gone. Browsers cap keepalive bodies at 64 KB. A string is at least as many
+// bytes as it has characters, so anything that long is out without building a
+// Blob of it; only a body in between is measured.
+function fitsKeepalive(body){
+  if(typeof body!=='string' || body.length>=60000) return false;
+  return body.length*3 < 60000 || new Blob([body]).size < 60000;
+}
 function serverTooLargeError(size, limit){
   const mb=n=>(n/1048576).toFixed(n<10*1048576 ? 1 : 0)+' MB';
   const e=new Error('This map is '+mb(size)+', more than this server accepts'+(limit ? ' ('+mb(limit)+')' : '')
@@ -88,7 +96,7 @@ const ServerStore = {
     const body=JSON.stringify(map);
     // keepalive lets a save started as the page closes finish anyway. Browsers
     // cap such a request at 64 KB, so a bigger map relies on the unload prompt.
-    const keepalive = body.length*3 < 60000 || new Blob([body]).size < 60000;
+    const keepalive = fitsKeepalive(body);
     const headers={'Content-Type':'application/json'};
     if(this._rev.has(map.id)) headers['If-Match']='"'+this._rev.get(map.id)+'"';
     const opt={method:'PUT',headers,body,keepalive};
@@ -112,7 +120,16 @@ const ServerStore = {
       throw e;
     }
   },
-  async remove(id){ this._rev.delete(id); try{ await this._j('api/maps/'+id,{method:'DELETE'}); }catch(e){ console.warn('map delete failed on the server; it is gone locally but may still exist remotely:', e.message); } },
+  // Thrown, not swallowed: the row menu reports a failed delete, and the map
+  // stays listed with its revision, as it still is on the server.
+  async remove(id){
+    try{ await this._j('api/maps/'+encodeURIComponent(id),{method:'DELETE'}); }
+    catch(e){
+      console.warn('map delete failed on the server:', e && e.message);
+      throw new Error(e && e.status ? 'the server answered HTTP '+e.status : 'the server could not be reached');
+    }
+    this._rev.delete(id);
+  },
   // Version history (SQLite-backed snapshots)
   async history(id){ try{ return await this._j('api/maps/'+id+'/versions'); }catch(e){ return []; } },
   async version(id, ref){ try{ return await this._j('api/maps/'+id+'/versions/'+ref); }catch(e){ return null; } }
@@ -8158,10 +8175,8 @@ function openRowMenu(btn, m){
     if(!confirm('Delete "'+(m.title||'Untitled')+'"?')) return;
     // The store keeps the map listed until the forge has agreed, so a failure
     // here leaves everything as it was - and must be said, not implied away.
-    try{ await Store.remove(m.id); }
+    try{ await deleteMapEverywhere(m.id); }
     catch(e){ toast('Could not delete the map: '+((e && e.message) || e)); return; }
-    dropPendingSaves(m.id);
-    if(map && map.id===m.id){ map=null; render(); }
     refreshList(); toast('Map deleted');
   };
   armRowPop(pop, btn);
@@ -8231,7 +8246,9 @@ async function togglePin(id){
   if(now) target.pinned = true; else delete target.pinned;
   try{ await Store.save(target); }
   catch(e){ toast('Could not update pin'); return; }
-  if(map && map.id===id){ if(now) map.pinned=true; else delete map.pinned; }
+  // Every copy this tab holds gets the pin too. A background tab kept the old
+  // value, and its next save, which the store no longer sees as stale, undid it.
+  for(const c of _mapCopies(id)){ if(now) c.pinned=true; else delete c.pinned; }
   refreshList();
   toast(now ? 'Pinned to top' : 'Unpinned');
 }
@@ -8675,6 +8692,7 @@ function scheduleSave(){
   if(!map || READONLY || map._ephemeral) return;   // live-session guest map is not persisted to a repo
   // A version being previewed from history is not the map: nothing it shows may be saved.
   if(typeof _historyPreview!=='undefined' && _historyPreview && _historyPreview.preview===map) return;
+  if(_deletedHere.has(map.id)){ if(_deletedHere.get(map.id)) _parkedSaves.add(map); return; }   // see deleteMapEverywhere()
   if(map._cloudEdit){ scheduleCloudSave(); return; }   // shared cloud map saves back to the Durable Object
   const target = map;          // bind THIS map: switching maps before the timer
   _pendingSaveMap = target;    // fires must NOT redirect the write onto another map
@@ -8702,14 +8720,26 @@ const _saveFailed=new Set();
 // A network failure is retried for as long as the tab is open, backing off to a
 // minute; going back online retries at once (see the 'online' listener below).
 const SAVE_RETRY_MS=[4000, 8000, 15000, 30000, 60000];
+// A map being deleted from this tab, and the saves of it held meanwhile. A save
+// that landed after the delete wrote the map back: the server creates a missing
+// map on PUT, and a forge takes the file again while its index hides it as
+// deleted. Held saves are dropped when the delete goes through and sent when it
+// fails, so a failed delete leaves the edit exactly where it was.
+const _deletedHere=new Map();    // map id -> true while its delete is on the wire, false once done
+const _parkedSaves=new Set();    // map objects whose save waits on a delete
+// The save of each map id that is on the wire, so a delete can wait for it.
+const _saveFlights=new Map();    // map id -> promise
 async function _runSave(target){
+  if(_deletedHere.has(target.id)){ if(_deletedHere.get(target.id)) _parkedSaves.add(target); return; }
   let st=_saveRuns.get(target); if(!st){ st={running:false, again:false, fails:0, retryTimer:0}; _saveRuns.set(target, st); }
   if(st.running){ st.again=true; return; }
   if(st.retryTimer){ clearTimeout(st.retryTimer); st.retryTimer=0; }   // this run is the retry
   st.running=true; _savesInFlight++;
-  let retry=false;
+  let retry=false, flight=null;
   try{
-    await Store.save(target);
+    flight=Store.save(target);
+    _saveFlights.set(target.id, flight);
+    await flight;
     st.fails=0; _saveFailed.delete(target);
     if(_pendingSaveMap===target) _pendingSaveMap=null;
     if(!st.again){ $('#savePill').classList.remove('saving'); $('#saveText').textContent='Saved'; }
@@ -8743,6 +8773,7 @@ async function _runSave(target){
     }
   } finally {
     st.running=false; _savesInFlight--;
+    if(flight && _saveFlights.get(target.id)===flight) _saveFlights.delete(target.id);
   }
   if(st.again){ st.again=false; return _runSave(target); }
   if(retry){
@@ -8756,11 +8787,40 @@ function retryFailedSavesNow(){
   _saveFailed.forEach(t=>{ const st=_saveRuns.get(t); if(st && st.retryTimer){ clearTimeout(st.retryTimer); st.retryTimer=0; _runSave(t); } });
 }
 window.addEventListener('online', retryFailedSavesNow);
+// Stop every save of map `id` that has not gone out yet - the debounced one and
+// any retry - and hold it in _parkedSaves, so a delete that fails can send it.
+function holdPendingSaves(id){
+  if(_pendingSaveMap && _pendingSaveMap.id===id){ clearTimeout(saveTimer); saveTimer=null; _parkedSaves.add(_pendingSaveMap); _pendingSaveMap=null; }
+  _saveFailed.forEach(t=>{ if(t.id!==id) return; const st=_saveRuns.get(t); if(st && st.retryTimer){ clearTimeout(st.retryTimer); st.retryTimer=0; _parkedSaves.add(t); } });
+}
 // A deleted map must not be written back by a save that was still waiting -
 // a debounced edit or a retry would otherwise recreate it a moment later.
 function dropPendingSaves(id){
-  if(_pendingSaveMap && _pendingSaveMap.id===id){ clearTimeout(saveTimer); saveTimer=null; _pendingSaveMap=null; }
-  _saveFailed.forEach(t=>{ if(t.id!==id) return; const st=_saveRuns.get(t); if(st && st.retryTimer){ clearTimeout(st.retryTimer); st.retryTimer=0; } _saveFailed.delete(t); });
+  holdPendingSaves(id);
+  _parkedSaves.forEach(t=>{ if(t.id===id) _parkedSaves.delete(t); });
+  _saveFailed.forEach(t=>{ if(t.id===id) _saveFailed.delete(t); });
+}
+// Delete map `id` from storage and from this tab. Its saves are held first and a
+// save already on the wire is waited for, because any of them landing after the
+// delete would write the map back. If the store refuses, the map stays as it was
+// and the held saves go out; the error is the caller's to report.
+async function deleteMapEverywhere(id){
+  _deletedHere.set(id, true);
+  holdPendingSaves(id);
+  for(let f=_saveFlights.get(id); f; f=_saveFlights.get(id)){
+    try{ await f; }catch(e){}                      // its own failure is the runner's to report
+    if(_saveFlights.get(id)===f) _saveFlights.delete(id);
+  }
+  try{ await Store.remove(id); }
+  catch(e){
+    _deletedHere.delete(id);
+    _parkedSaves.forEach(t=>{ if(t.id===id){ _parkedSaves.delete(t); _runSave(t); } });
+    throw e;
+  }
+  _deletedHere.set(id, false);   // gone: a stale copy's save is dropped, not held
+  dropPendingSaves(id);
+  closeTabsFor(id);
+  if(map && map.id===id){ map=null; render(); }
 }
 // Commit any pending debounced edit to ITS OWN map right now - call before
 // switching maps so the write lands on the map that was edited, never on the
@@ -8774,11 +8834,12 @@ function flushPendingSave(){
 }
 // Anything not yet written when the page goes away: a debounced save still
 // waiting (0.6s server / 1.5s cloud), a save on the wire, or a shared map's
-// pending cloud edit, or a save that failed and has not yet been redone. Closing
-// or reloading inside that window used to drop the last edit without a word.
+// pending cloud edit, or a save that failed and has not yet been redone, or one
+// held while its map is being deleted. Closing or reloading inside that window
+// used to drop the last edit without a word.
 function hasUnsavedWork(){
-  let cloud=false; try{ cloud=!!_cloudSaveTimer; }catch(e){}
-  return !!(saveTimer || _savesInFlight>0 || _saveFailed.size>0 || cloud);
+  let cloud=false; try{ cloud=!!_cloudSaveTimer || (!!_cloudUnsaved && _cloudUnsaved===map); }catch(e){}
+  return !!(saveTimer || _savesInFlight>0 || _saveFailed.size>0 || _parkedSaves.size>0 || cloud);
 }
 // Start the write at once and let the browser ask whether to leave. The prompt
 // is the browser's own (its text cannot be set); it only appears while there
@@ -15773,6 +15834,27 @@ function closeTab(i){
   } else if(i<_tabActive) _tabActive--;
   renderTabs();
 }
+// A deleted map's tab goes with it. Left open, it showed a map that no longer
+// exists, and an edit made in it saved the map back.
+function closeTabsFor(id){
+  if(!_tabs.some(t=>t.key===id)) return;
+  const active=_tabs[_tabActive], at=_tabActive;
+  _tabs=_tabs.filter(t=>t.key!==id);
+  if(active && active.key===id){
+    _tabActive=-1;              // force _activateTab to run (its guard skips same-index calls)
+    if(_tabs.length) _activateTab(Math.min(Math.max(0, at-1), _tabs.length-1));
+  } else _tabActive=_tabs.indexOf(active);
+  renderTabs();
+}
+// Every copy of map `id` this tab holds: the open map and the one in its tab.
+// A change made to the stored map has to reach all of them, or the next save
+// of a stale copy undoes it.
+function _mapCopies(id){
+  const out=[];
+  const add=m=>{ if(m && m.id===id && !out.includes(m)) out.push(m); };
+  add(map); _tabs.forEach(t=>add(t.map));
+  return out;
+}
 $('#tabsBtn')?.addEventListener('click',()=>setTabsEnabled(!tabsEnabled));
 document.getElementById('tabNew')?.addEventListener('click',()=>{ if(!tabsEnabled) setTabsEnabled(true); createMap(); });
 
@@ -18858,9 +18940,11 @@ function sharedApiUrl(id){
 // no AUTH_SECRET configured it returns 501 and we fall back to legacy capability links.
 const Session = {
   jwt:null, exp:0, id:null, login:null, _pending:null, _off:false,
+  // The identity held now, if it is still good for a minute; never a request.
+  cached(){ return (this.jwt && (Date.now()/1000) < this.exp-60) ? this.jwt : null; },
   async ensure(){
     if(this._off) return null;
-    if(this.jwt && (Date.now()/1000) < this.exp-60) return this.jwt;
+    if(this.cached()) return this.jwt;
     if(this._pending) return this._pending;
     this._pending=(async()=>{
       try{
@@ -18878,10 +18962,19 @@ const Session = {
   clear(){ this.jwt=null; this.exp=0; this.id=null; this.login=null; this._off=false; }
 };
 // All collab Durable-Object calls go through here so they carry the Bearer identity.
+function _collabHeaders(headers, jwt){
+  const out={ ...(headers||{}) };
+  if(jwt) out['Authorization']='Bearer '+jwt;
+  return out;
+}
 async function _collabFetch(url, opts={}){
-  const headers={ ...(opts.headers||{}) };
-  const jwt=await Session.ensure(); if(jwt) headers['Authorization']='Bearer '+jwt;
-  return fetch(url, { ...opts, headers });
+  return fetch(url, { ...opts, headers:_collabHeaders(opts.headers, await Session.ensure()) });
+}
+// For a request that has to leave while the page is closing: nothing is awaited
+// before it is sent, so it goes in this task, with the identity already held,
+// and it is keepalive when its body fits, so it outlives the page.
+function _collabFetchNow(url, opts={}){
+  return fetch(url, { ...opts, keepalive:fitsKeepalive(opts.body), headers:_collabHeaders(opts.headers, Session.cached()) });
 }
 // ---- "Shared with me" library: links you've opened, kept per-browser ----
 function _sharedStore(){ try{ return JSON.parse(localStorage.getItem('mindspark:sharedMaps')||'[]'); }catch(e){ return []; } }
@@ -19172,12 +19265,33 @@ async function _recoverCloudSave(ce){
     return true;
   } finally { map._healing=false; }
 }
+// The shared map whose last edit has not reached the room because a save of it
+// failed. It holds the page like any unsaved edit (hasUnsavedWork), and a network
+// failure is retried on the same back-off as every other save. It used to end at
+// "Save failed": nothing retried it and closing the tab lost it without a prompt.
+let _cloudUnsaved=null, _cloudFails=0, _cloudRetryTimer=0;
+function _cloudSaveSettled(){
+  _cloudUnsaved=null; _cloudFails=0;
+  if(_cloudRetryTimer){ clearTimeout(_cloudRetryTimer); _cloudRetryTimer=0; }
+}
+// `retry` is false when sending the same edit again cannot help (the link no
+// longer grants editing): the edit is still held, but not resent.
+function _cloudSaveFailed(target, retry){
+  _cloudUnsaved=target;
+  if(!retry) return;
+  const ms=SAVE_RETRY_MS[Math.min(_cloudFails, SAVE_RETRY_MS.length-1)];
+  _cloudFails++;
+  clearTimeout(_cloudRetryTimer);
+  _cloudRetryTimer=setTimeout(()=>{ _cloudRetryTimer=0; if(map===target && map._cloudEdit) return _doCloudSave(map._cloudEdit); }, ms);
+}
 async function _doCloudSave(ce, retried){
+  if(_cloudRetryTimer){ clearTimeout(_cloudRetryTimer); _cloudRetryTimer=0; }   // this run is the retry
+  const target=map;
   const url=sharedApiUrl(ce.id);
   if(!url){ $('#saveText').textContent='Save failed'; return; }
   const cur=_shareePayload(map);
   const ops=cloudDiff(map._cloudBase||cur, cur);
-  if(!ops.length){ $('#savePill').classList.remove('saving'); $('#saveText').textContent='Saved'; return; }
+  if(!ops.length){ _cloudSaveSettled(); $('#savePill').classList.remove('saving'); $('#saveText').textContent='Saved'; return; }
   try{
     const r=await _collabFetch(url, { method:'PATCH', headers:{'Content-Type':'application/json','X-Edit-Token':ce.token}, body:JSON.stringify({ops}) });
     if(!r.ok) throw new Error('HTTP '+r.status);
@@ -19187,16 +19301,21 @@ async function _doCloudSave(ce, retried){
     _cloudPollSig = JSON.stringify(res && res.map ? res.map : _shareePayload(map));
     if(res && res.map) _noteCloudRev(r); else _cloudPollRev=null;   // what we hold is that revision
     nudgeCloudPoll();
+    _cloudSaveSettled();
     $('#savePill').classList.remove('saving'); $('#saveText').textContent='Saved';
   }catch(e){
     if(!retried && /\b403\b/.test(String(e.message))){
       if(await _recoverCloudSave(ce)) return _doCloudSave(map._cloudEdit, true);
+      _cloudSaveFailed(target, false);
       $('#savePill').classList.remove('saving'); $('#saveText').textContent='Save failed';
       toast('This shared link is out of sync. Ask the map owner for a fresh edit link.');
       return;
     }
-    $('#savePill').classList.remove('saving'); $('#saveText').textContent='Save failed';
-    toast('Couldn\u2019t save shared map: '+(e.message||e));
+    console.warn('shared map save failed:', e && e.message);
+    $('#savePill').classList.remove('saving'); $('#saveText').textContent = _cloudFails ? 'Not saved - retrying' : 'Retrying…';
+    // Said once per run of failures, not on every retry.
+    if(!_cloudFails) toast('Couldn’t save the shared map ('+(e.message||e)+') - retrying. Keep this tab open until it says Saved.');
+    _cloudSaveFailed(target, true);
   }
 }
 function scheduleCloudSave(){
@@ -19208,17 +19327,41 @@ function scheduleCloudSave(){
   clearTimeout(_cloudSaveTimer);
   _cloudSaveTimer=setTimeout(()=>{ _cloudSaveTimer=0; _doCloudSave(ce); }, 1200);
 }
-// Fire any pending cloud edit immediately (used when leaving a shared map): send the
-// diff without adopting back, since we're switching away from this map.
-function flushCloudSave(){
-  if(!_cloudSaveTimer) return;
+// Send any unsaved shared-map edit now: one still waiting out its debounce, or
+// one whose save failed. Used when the page closes and when leaving the map, so
+// it is sent at once and keepalive (_collabFetchNow): an ordinary request made
+// on the way out was cancelled with the page. Nothing is adopted back. If it
+// fails and this map is still open (the user chose to stay), it is held and
+// retried; if the map was left, `announce` says the edit did not make it.
+function flushCloudSave(announce){
+  const pending=!!_cloudSaveTimer || (!!_cloudUnsaved && _cloudUnsaved===map);
   clearTimeout(_cloudSaveTimer); _cloudSaveTimer=0;
-  const ce=map && map._cloudEdit; if(!ce) return;
+  if(_cloudRetryTimer){ clearTimeout(_cloudRetryTimer); _cloudRetryTimer=0; }
+  if(!pending) return;
+  const target=map, ce=target && target._cloudEdit; if(!ce) return;
   const url=sharedApiUrl(ce.id); if(!url) return;
-  const ops=cloudDiff(map._cloudBase||_shareePayload(map), _shareePayload(map));
-  if(!ops.length) return;
-  try{ _collabFetch(url, { method:'PATCH', headers:{'Content-Type':'application/json','X-Edit-Token':ce.token}, body:JSON.stringify({ops}) }).catch(()=>{}); }catch(e){}
+  const sent=_shareePayload(target);
+  const ops=cloudDiff(target._cloudBase||sent, sent);
+  if(!ops.length){ _cloudSaveSettled(); return; }
+  const failed=e=>{
+    console.warn('shared map: the last edit was not saved:', e && e.message);
+    if(map===target) _cloudSaveFailed(target, true);
+    else{ if(_cloudUnsaved===target) _cloudSaveSettled(); if(announce) toast('Your last change to the shared map was not saved ('+((e && e.message) || e)+').'); }
+  };
+  try{
+    _collabFetchNow(url, { method:'PATCH', headers:{'Content-Type':'application/json','X-Edit-Token':ce.token}, body:JSON.stringify({ops}) })
+      .then(r=>{
+        if(!r.ok) throw new Error('HTTP '+r.status);
+        target._cloudBase=_cloneObj(sent);
+        if(_cloudUnsaved===target) _cloudSaveSettled();
+      })
+      .catch(failed);
+  }catch(e){ failed(e); }
 }
+// Back online: a shared-map edit waiting out its back-off goes now.
+window.addEventListener('online', ()=>{
+  if(_cloudRetryTimer && map && map===_cloudUnsaved && map._cloudEdit){ clearTimeout(_cloudRetryTimer); _cloudRetryTimer=0; _doCloudSave(map._cloudEdit); }
+});
 // Polling, so shared maps reflect others' edits without a live session.
 // A fixed 5 s was about 17,000 requests a day for every open tab, each one
 // downloading the whole map. Now the wait grows by half while nothing changes,
@@ -19334,7 +19477,7 @@ function _applySharedMap(id, token, data){
 // banner/read-only state, and clear #shared= from the URL so you can switch straight
 // back to "Your maps" in the same session (no browser back button needed).
 function exitSharedMode(){
-  flushCloudSave();
+  flushCloudSave(true);
   stopCloudPoll();
   const ce=document.getElementById('cloudEditBanner'); if(ce) ce.remove();
   const sb=document.getElementById('sharedBanner'); if(sb) sb.remove();

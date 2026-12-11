@@ -21,10 +21,12 @@ function harness({ saveImpl, mode = 'cloud', lastBackupOk }) {
      let _cloudSaveTimer = 0;
      const _saveRuns = new WeakMap(); let _savesInFlight = 0;
      const _saveFailed = new Set(); const SAVE_RETRY_MS = ${JSON.stringify(extractConst('SAVE_RETRY_MS'))};
+     const _deletedHere = new Map(); const _parkedSaves = new Set(); const _saveFlights = new Map();
      ${extractFunction('_runSave')}
      ${extractFunction('scheduleSave')}
      ${extractFunction('hasUnsavedWork')}
      ${extractFunction('retryFailedSavesNow')}
+     ${extractFunction('holdPendingSaves')}
      ${extractFunction('dropPendingSaves')}
      return { scheduleSave, hasUnsavedWork, retryFailedSavesNow, dropPendingSaves };`)($, setTimeout, clearTimeout, m => toasts.push(m), Store, mode, () => 'GitLab', false, map);
   return { run: api.scheduleSave, api, timers, toasts, saves, el, map };
