@@ -315,11 +315,14 @@ A plain REST API - build other clients, scripts, or integrations on top of it.
 
 | Method   | Path             | Description                          |
 |----------|------------------|--------------------------------------|
-| `GET`    | `/api/maps`      | List all maps (id, title, color)     |
+| `GET`    | `/api/maps`      | List all maps (id, title, color, pinned, folderId) |
 | `GET`    | `/api/maps/:id`  | Get one full map (nodes + structure) |
 | `POST`   | `/api/maps`      | Create a map (body = map JSON)       |
 | `PUT`    | `/api/maps/:id`  | Update / upsert a map                |
 | `DELETE` | `/api/maps/:id`  | Delete a map                         |
+| `GET`    | `/api/folders`   | List folders (id, name, parentId)    |
+| `POST`   | `/api/folders`   | Create, rename or move a folder      |
+| `DELETE` | `/api/folders/:id` | Delete a folder. Its maps and child folders move up one level; `?deleteMaps=1` deletes the maps filed in it instead |
 | `GET`    | `/healthz`       | Health check                         |
 
 The collaboration worker exposes a separate `/api/collab/*` surface (shared-map read/write, access-control list, link modes) plus `/api/session` (mint a signed identity) and `/api/import` (GPT map import). Those are documented in [`worker/README.md`](worker/README.md).
