@@ -10,8 +10,8 @@ import { loadFns, extractConst } from './helpers/load-app-fns.mjs';
 
 const FORGES = extractConst('FORGES');
 
-const probe = (fetchImpl, url = 'https://api.github.com/') =>
-  loadFns(['forgeHostResponds'], { fetch: fetchImpl }).forgeHostResponds(url);
+const probe = (fetchImpl, url = 'https://api.github.com/', timeoutMs) =>
+  loadFns(['forgeHostResponds'], { fetch: fetchImpl }).forgeHostResponds(url, timeoutMs);
 
 const failure = (forge, host, origin, answered) =>
   loadFns(['signInFailure']).signInFailure(forge, host, origin, answered).message;
@@ -31,39 +31,58 @@ describe('forgeHostResponds - reachability, not permission', () => {
     assert.equal(seen.length, 1);
     assert.equal(seen[0].mode, 'no-cors');
     assert.equal(seen[0].cache, 'no-store');
+    assert.ok(seen[0].signal instanceof AbortSignal, 'the probe is armed with a timeout signal');
+  });
+
+  test('a connection that hangs is abandoned, not waited on twice', async () => {
+    let armed;
+    // Stands in for a socket that accepts and then never answers. The pending
+    // timer is what a real connection also holds: AbortSignal.timeout() refs
+    // nothing, so without a live handle Node drains the loop before it fires.
+    const hung = (url, init) => new Promise((_, reject) => {
+      armed = init.signal;
+      const socket = setTimeout(() => reject(new Error('the peer never answered')), 5000);
+      init.signal.addEventListener('abort', () => { clearTimeout(socket); reject(init.signal.reason); });
+    });
+    const started = Date.now();
+    assert.equal(await probe(hung, 'https://api.github.com/', 50), false);
+    assert.equal(armed.aborted, true, 'the probe gave up on its own, the peer did not answer');
+    assert.ok(Date.now() - started < 5000, 'a silent packet drop reads as unreachable, promptly');
   });
 });
 
 describe('signInFailure - one message per cause', () => {
-  test('answered: names the host and origin, says CORS, offers no proxy advice', () => {
+  test('answered: names the host and the origin and says CORS', () => {
     const msg = failure(FORGES.github, 'api.github.com', 'https://maps.example.com', true);
     assert.match(msg, /api\.github\.com/);
     assert.match(msg, /https:\/\/maps\.example\.com/);
     assert.match(msg, /CORS/);
-    assert.doesNotMatch(msg, /GH_OAUTH\.apiProxy/,
-      'a readable-answer refusal is not solved by deploying a proxy');
   });
 
-  test('no connection: says what it is, and points a GitHub deployer at the proxy', () => {
+  test('answered: a forge hint is not offered, because a readable answer is not a blocked network', () => {
+    const forged = { label: 'GitHub', unreachableHint: 'SET THE PROXY AND REDEPLOY' };
+    const msg = failure(forged, 'api.github.com', 'https://maps.example.com', true);
+    assert.match(msg, /answered/);
+    assert.doesNotMatch(msg, /SET THE PROXY/,
+      'proxy advice here sends people to change a setting that does not fix a readable answer');
+  });
+
+  test('no connection: names the host, names the causes, and never says CORS', () => {
     const msg = failure(FORGES.github, 'api.github.com', 'https://maps.example.com', false);
     assert.match(msg, /could not open a connection to api\.github\.com/);
     assert.match(msg, /DNS, a firewall, a VPN or a blocking proxy/);
-    assert.match(msg, /GH_OAUTH\.apiProxy/, 'the one actionable fix for this case is the proxy');
     assert.doesNotMatch(msg, /CORS/, 'sending people to CORS here is the bug this replaced');
   });
 
-  test('no connection on a self-hosted forge: no GitHub-only advice', () => {
+  test('no connection: a hint is appended only for the forge that carries one', () => {
+    const hint = 'If you run this deployment, its Worker can reach the API for you.';
+    const withHint = failure({ label: 'GitHub', unreachableHint: hint }, 'api.github.com', 'https://maps.example.com', false);
+    assert.ok(withHint.endsWith(' ' + hint), 'the hint is one extra sentence, not a replacement');
+
     for (const key of ['gitea', 'gitlab']) {
       const msg = failure(FORGES[key], key === 'gitea' ? 'git.example.com' : 'gitlab.com', 'https://maps.example.com', false);
       assert.match(msg, /could not open a connection/);
-      assert.doesNotMatch(msg, /GH_OAUTH\.apiProxy/, key + ' cannot be proxied by this app');
+      assert.ok(!msg.includes(hint), key + ' ships no deployment hint, so nothing is appended');
     }
-  });
-
-  test('only GitHub ships the deployer hint, so the table stays one row per forge', () => {
-    const withHint = Object.entries(FORGES).filter(([, f]) => f.unreachableHint).map(([k]) => k);
-    assert.deepEqual(withHint, ['github']);
-    assert.match(FORGES.github.unreachableHint, /deployment/,
-      'the hint is addressed to whoever runs the deployment, not the end user');
   });
 });

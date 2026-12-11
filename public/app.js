@@ -168,10 +168,6 @@ const FORGES = {
     // needs email verification and a CAPTCHA. Both sign-in paths just point at
     // it, so someone arriving without an account has somewhere to go.
     signupUrl(){ return 'https://github.com/signup'; },
-    // Said only when the browser could not open a connection at all. GitHub is
-    // the one forge this app can proxy through the deployment's own Worker, so
-    // the sentence is aimed at whoever runs the deployment, not at every reader.
-    unreachableHint: 'If you run this deployment, its Worker can reach the API for you: set GH_OAUTH.apiProxy and redeploy.',
     tokenPlaceholder:'github_pat_\u2026',
     // Which scope the user is missing, per forge, for the two failures
     // _ensureRepo() can actually diagnose.
@@ -481,14 +477,20 @@ function cspConnectSrc(){
 // response comes back, and rejects only when none did, which is the one
 // browser-level difference between "this origin may not read the answer" (CORS)
 // and "this origin cannot reach the host at all" (DNS, firewall, VPN, proxy).
-async function forgeHostResponds(url){
-  try{ await fetch(url, {mode:'no-cors', cache:'no-store'}); return true; }
+// The timeout is not cosmetic: behind a firewall that drops packets silently the
+// /user request has already waited out the browser's connection timeout, and an
+// uncapped probe would make the user wait that long a second time. A probe that
+// times out reads as "no connection", which is the right answer for that case.
+async function forgeHostResponds(url, timeoutMs=5000){
+  try{ await fetch(url, {mode:'no-cors', cache:'no-store', signal: AbortSignal.timeout(timeoutMs)}); return true; }
   catch(e){ return false; }
 }
 // The error for a sign-in request that produced no readable answer. The two
 // causes need different fixes, so they never share one sentence: `answered`
-// says the host replied and the page may not read it, and only a forge that a
-// deployment can proxy carries the hint about GH_OAUTH.apiProxy.
+// says the host replied and the page may not read it. Only the no-connection
+// branch appends a forge's `unreachableHint`, which is advice for whoever runs
+// the deployment rather than for every reader. No forge carries one today: the
+// only setting it could name arrives with the API proxy.
 function signInFailure(forge, host, origin, answered){
   if(answered){
     return new Error(host+' answered, but the browser would not let this page read the response: that host does not send CORS headers allowing '+origin+'. '
