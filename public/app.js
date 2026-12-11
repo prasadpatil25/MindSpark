@@ -63,7 +63,9 @@ const ServerStore = {
     if(!r.ok){ const e=new Error(r.status); e.status=r.status; try{ e.body=await r.json(); }catch(_){} throw e; }
     return r.status===204?null:r.json();
   },
-  async list(){ try{ return await this._j('api/maps'); }catch(e){ return []; } },
+  // Throws when the server cannot answer: an empty list is a fact about the
+  // user's maps, and boot creates a first map on it (see _proceedBoot).
+  async list(){ return this._j('api/maps'); },
   // The server's revision of each map this tab has read or written (its ETag).
   // A save names it (If-Match), so a save from a tab that missed a change made
   // elsewhere - another tab, another person on the same server - is refused
@@ -204,6 +206,8 @@ const FORGES = {
     // split, so the two targets are asked for separately.
     writeUrl(r, path){ return this.contentsUrl(r, path); },
     treeUrl(r, path){ return this.contentsUrl(r, path); },
+    // The contents listing comes whole, in one answer (GitHub stops at 1,000 entries).
+    treeNextUrl(){ return null; },
     treeFiles(json){ return (json||[]).filter(f=>f.type==='file').map(f=>f.name); },
     commitsUrl(r, path, limit){ return `${this.repoUrl(r)}/commits?path=${path}&${this.commitsLimitParam}=${limit}`; },
     parseCommits(json){
@@ -296,6 +300,8 @@ const FORGES = {
     // split, so the two targets are asked for separately.
     writeUrl(r, path){ return this.contentsUrl(r, path); },
     treeUrl(r, path){ return this.contentsUrl(r, path); },
+    // The contents listing comes whole, in one answer (GitHub stops at 1,000 entries).
+    treeNextUrl(){ return null; },
     treeFiles(json){ return (json||[]).filter(f=>f.type==='file').map(f=>f.name); },
     commitsUrl(r, path, limit){ return `${this.repoUrl(r)}/commits?path=${path}&${this.commitsLimitParam}=${limit}`; },
     parseCommits(json){
@@ -386,6 +392,13 @@ const FORGES = {
     writeUrl(r, path){ return `${this._project(r)}/repository/files/${encodeURIComponent(path)}`; },
     treeUrl(r, path){
       return `${this._project(r)}/repository/tree?path=${encodeURIComponent(path)}&ref=${encodeURIComponent(r.branch)}&per_page=100`;
+    },
+    // A page holds at most 100 entries; X-Next-Page names the next one and is
+    // empty on the last. Reading only the first page hid every map past the
+    // hundredth from orphan recovery.
+    treeNextUrl(url, res){
+      const next=res && res.headers && res.headers.get('X-Next-Page');
+      return next ? url.replace(/&page=\d+$/, '')+'&page='+encodeURIComponent(next) : null;
     },
     // GitLab calls a file a "blob"; `tree` is a subdirectory.
     treeFiles(json){ return (json||[]).filter(f=>f.type==='blob').map(f=>f.name); },
@@ -536,6 +549,12 @@ const INDEX_STAMP_MS = 10*60*1000;
 
 const BACKUP_KEEP = 20;     // local map backups kept besides unsynced ones (CloudStore._putBackup)
 function isQuotaError(e){ return !!(e && (e.name==='QuotaExceededError' || e.name==='NS_ERROR_DOM_QUOTA_REACHED' || e.code===22 || e.code===1014)); }
+// How long a refused token refresh waits for another tab's refresh to land
+// before deciding the session is over (CloudStore._refresh).
+const REFRESH_RACE_MS=1500;
+// Pages of a folder listing read at most (CloudStore._listMapFiles): 100 x 100
+// map files, and a stop should a forge keep naming a next page.
+const TREE_PAGE_LIMIT=100;
 const CloudStore = {
   token:null, user:null, repo:DEFAULT_REPO,
   // Namespace of the target project; null means the signed-in account. Set
@@ -606,8 +625,19 @@ const CloudStore = {
     }
     return this._refreshing;
   },
+  // Another tab of this browser may have refreshed the session already: tabs
+  // share the stored pair but not _refreshOnce(). Its token is then the one to
+  // use. On GitLab the refresh token rotates, so a grant this tab sends with the
+  // same refresh token is refused, and treating that as an expired session
+  // wiped the pair the other tab had just stored, signing both out.
+  _adoptStoredToken(stale){
+    let t=null; try{ t=localStorage.getItem(this._tokenKey()); }catch(e){}
+    if(!t || t===stale) return false;
+    this.token=t; return true;
+  },
   async _refresh(stale){
     if(this.token!==stale) return true;
+    if(this._adoptStoredToken(stale)) return true;
     let rec=null; try{ rec=JSON.parse(localStorage.getItem(this._refreshKey())||'null'); }catch(e){}
     const o=this.forge.oauth;
     // No refresh token (an access token pasted by hand) and the forge refuses
@@ -626,7 +656,14 @@ const CloudStore = {
     }catch(e){ return false; }                     // offline: nothing is known yet, keep the session
     let d=null; if(r.ok){ try{ d=await r.json(); }catch(e){} }
     if(!d || !d.access_token){
-      if(r.status>=400 && r.status<500) this._sessionExpired();   // the grant itself was refused
+      if(r.status>=400 && r.status<500){
+        // Refused: possibly because another tab spent this refresh token a
+        // moment ago. Its answer may still be on the way, so look twice.
+        if(this._adoptStoredToken(stale)) return true;
+        await new Promise(res=>setTimeout(res, REFRESH_RACE_MS));
+        if(this._adoptStoredToken(stale)) return true;
+        this._sessionExpired();                     // the grant itself was refused
+      }
       return false;
     }
     this.token=d.access_token;
@@ -944,11 +981,18 @@ const CloudStore = {
     }
   },
   // List map ids present in the maps/ folder.
+  // Every page of it: the forge says where the next one is (treeNextUrl).
   async _listMapFiles(){
-    const r=await this._fetch(this.forge.treeUrl(this._ref(), 'maps'));
-    if(r.status===404) return [];
-    if(!r.ok) throw new Error('Could not list maps (HTTP '+r.status+')');
-    return this.forge.treeFiles(await r.json()).filter(n=>/\.json$/.test(n)).map(n=>n.replace(/\.json$/,''));
+    const names=[];
+    let url=this.forge.treeUrl(this._ref(), 'maps');
+    for(let page=0; url && page<TREE_PAGE_LIMIT; page++){
+      const r=await this._fetch(url);
+      if(r.status===404) return names;
+      if(!r.ok) throw new Error('Could not list maps (HTTP '+r.status+')');
+      names.push(...this.forge.treeFiles(await r.json()));
+      url=this.forge.treeNextUrl(url, r);
+    }
+    return names.filter(n=>/\.json$/.test(n)).map(n=>n.replace(/\.json$/,''));
   },
   // Map files that exist but are absent from the index AND not tombstoned - i.e.
   // maps lost to a damaged/clobbered index. Returns ready-to-restore entries.
@@ -1054,7 +1098,11 @@ const CloudStore = {
   },
   // public API matching ServerStore
   async list(){ return this.index.slice(); },
-  async get(id){
+  // opts.backup=false: a read that only looks (cross-map search). Every read
+  // used to refresh the local backup, so one search wrote every map into
+  // localStorage, scanned all keys each time, and pushed the maps the user works
+  // on out of the BACKUP_KEEP slots in favour of maps that merely matched.
+  async get(id, opts){
     try{
       const r=await this._fetch(this.forge.contentsUrl(this._ref(), `maps/${id}.json`));
       if(r.status===404){
@@ -1071,7 +1119,7 @@ const CloudStore = {
       // supplies somewhere else to read it from when it hasn't.
       const json = this.forge.isInlined(data) ? this._decode(data.content) : await this._readLargeBlob(data);
       const parsed=JSON.parse(json);
-      this._putBackup(id, json, false);           // refresh local copy
+      if(!(opts && opts.backup===false)) this._putBackup(id, json, false);   // refresh local copy
       return parsed;
     }catch(e){
       console.warn('CloudStore.get', e);
@@ -6379,9 +6427,14 @@ window.addEventListener('paste', e => {
 // keyed by the map's "updated" stamp. It used to download every map from the
 // forge again on every query (6 at a time), which in cloud mode burned the
 // hourly API budget in a few searches.
-const _searchCache=new Map();   // map id -> {updated, id, title, rows:[{id, plain, notes}]}
+// Each row keeps its text lower-cased as well, so a keystroke does not
+// lower-case every row of every map again.
+const _searchCache=new Map();   // map id -> {updated, id, title, rows:[{id, plain, notes, lplain, lnotes}]}
 function _searchRows(m){
-  return Object.values(m.nodes||{}).map(n=>({ id:n.id, plain:nodeTextPlain(n.text||''), notes:(n.notes||'').replace(/<[^>]*>/g,' ') }));
+  return Object.values(m.nodes||{}).map(n=>{
+    const plain=nodeTextPlain(n.text||''), notes=(n.notes||'').replace(/<[^>]*>/g,' ');
+    return { id:n.id, plain, notes, lplain:plain.toLowerCase(), lnotes:notes.toLowerCase() };
+  });
 }
 async function searchAllMaps(query){
   const q=(query||'').trim().toLowerCase();
@@ -6398,7 +6451,7 @@ async function searchAllMaps(query){
         if(map && meta.id===map.id) return { id:map.id, title:map.title, rows:_searchRows(map) };   // the open map: always live
         const hit=_searchCache.get(meta.id);
         if(hit && meta.updated && hit.updated===meta.updated) return hit;
-        const m = await Store.get(meta.id);
+        const m = await Store.get(meta.id, { backup:false });   // looking is not opening: see CloudStore.get
         if(!(m && m.nodes)) return null;
         const e={ id:m.id||meta.id, title:m.title, updated:meta.updated, rows:_searchRows(m) };
         if(_searchCache.size>=500) _searchCache.clear();
@@ -6409,10 +6462,10 @@ async function searchAllMaps(query){
     for(const m of maps){
       if(!m) continue;
       for(const r of m.rows){
-        const plain=r.plain.toLowerCase(), notes=r.notes.toLowerCase();
-        if(plain.includes(q) || notes.includes(q)){
-          const src=plain.includes(q)?r.plain:r.notes;
-          const at=src.toLowerCase().indexOf(q);
+        const inPlain=r.lplain.includes(q);
+        if(inPlain || r.lnotes.includes(q)){
+          const src=inPlain?r.plain:r.notes;
+          const at=(inPlain?r.lplain:r.lnotes).indexOf(q);
           const snippet=(at>30?'…':'')+src.slice(Math.max(0,at-30), at+q.length+40).trim()+'…';
           results.push({ mapId:m.id, mapTitle:m.title||'Untitled', nodeId:r.id, snippet });
           if(results.length>=200) return results;
@@ -15156,8 +15209,8 @@ async function applyGrootFace(){
 // loop, which is what this layer was doing when background-position cost
 // 859ms of main thread per 5s on a 6x-throttled CPU (measured; the fix
 // history lives in styles.css above the boat-layer rule).
-// prefers-reduced-motion hides the layers in CSS, and the canvas loops skip
-// their work to match.
+// prefers-reduced-motion hides the layers in CSS, and the canvas loop stops to
+// match.
 // LOOK_FX maps a look to the layer classes it mounts, top-most first.
 const LOOK_FX = { sailboat:['wave-layer','wave-layer-mid','wave-layer-far','swell-layer'], matrix:['matrix-rain'], mountain:['mountain-layer'], studio:['studio-layer'] };
 let _fxEl=null, _fxEls=[], _fxLayers=null;
@@ -15173,14 +15226,17 @@ let _fxEl=null, _fxEls=[], _fxLayers=null;
 let _fxCanvas=null, _fxCtx=null, _fxRaf=null, _fxW=0, _fxH=0;
 let _fxPausedUntil=0, _fxResizeTimer=null, _fxResizeObs=null;
 let _fxDraw=null, _fxOnAlloc=null, _fxOnStop=null, _fxColorVar='', _fxColor='';
-let _fxReducedQ=null, _fxLast=0;
+let _fxReducedQ=null, _fxLast=0, _fxMinGap=0;
 const _MATRIX_CHARS='ﾊﾐﾋｰｳｼﾅﾓﾆｻﾜﾂｵﾘｱﾎﾃﾏﾐｶｷﾑﾕﾗｾﾈｽﾀﾇﾍｦｧｨｩｪｫｬｭｮｯｰｱｲｳｴｵｶｷｸｹｺｻ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 let _matrixCols=null;
 const CANVAS_FX = {
   'matrix-rain': { canvasClass:'matrix-rain-canvas', colorVar:'--accent', draw:_drawMatrixRain,
                    onAlloc:_allocMatrixCols, onStop:function(){ _matrixCols=null; } },
   'mountain-layer': { canvasClass:'mountain-layer-canvas', colorVar:'--line', draw:_drawGondolas },
-  'studio-layer': { canvasClass:'studio-layer-canvas', colorVar:'--ink', draw:_drawStudio },
+  // fps: an optional frame cap. The hatch moves under 0.2 px per frame even at
+  // 15 fps, so drawing its ~270 full-height lines at 60-120 Hz painted the same
+  // picture several times over.
+  'studio-layer': { canvasClass:'studio-layer-canvas', colorVar:'--ink', draw:_drawStudio, fps:15 },
 };
 // Colour comes from a theme variable (--accent, --line), so it is re-read on
 // start, after a debounced resize and whenever the theme changes - the theme
@@ -15231,10 +15287,14 @@ function _fxResize(){
 }
 function _fxFrame(now){
   if(!_fxDraw || !_fxCtx){ _fxRaf=null; return; }
-  // .matches is read live, so flipping the OS setting takes effect next frame.
-  if(_fxReducedQ && _fxReducedQ.matches){ _fxRaf=requestAnimationFrame(_fxFrame); return; }
+  // Reduced motion: the layer is hidden in CSS, so the loop stops rather than
+  // waking every frame to do nothing; _fxReducedChanged restarts it.
+  if(_fxReducedQ && _fxReducedQ.matches){ _fxRaf=null; return; }
   if(now < _fxPausedUntil){ _fxRaf=requestAnimationFrame(_fxFrame); return; }
-  const dt=Math.min(33, now - (_fxLast||now));
+  if(_fxMinGap && _fxLast && now - _fxLast < _fxMinGap){ _fxRaf=requestAnimationFrame(_fxFrame); return; }
+  // A long gap (a hidden tab) is clamped so nothing jumps; a capped look's
+  // ordinary gap is longer than an uncapped frame, so its clamp is too.
+  const dt=Math.min(_fxMinGap ? 2*_fxMinGap : 33, now - (_fxLast||now));
   _fxLast=now;
   if(!_fxW || !_fxH) _fxApplySize();
   _fxDraw(_fxCtx, _fxW, _fxH, dt);
@@ -15251,9 +15311,12 @@ function _startFxCanvas(spec){
   _fxCtx=_fxCanvas.getContext('2d');
   _fxDraw=spec.draw; _fxOnAlloc=spec.onAlloc||null; _fxOnStop=spec.onStop||null;
   _fxColorVar=spec.colorVar||''; _fxColor='';
+  _fxMinGap=spec.fps ? 1000/spec.fps : 0;
   _fxUpdateColor();
   _fxApplySize();
+  if(_fxReducedQ) _fxReducedQ.removeEventListener('change', _fxReducedChanged);
   _fxReducedQ=window.matchMedia('(prefers-reduced-motion: reduce)');
+  _fxReducedQ.addEventListener('change', _fxReducedChanged);
   if(_fxResizeObs) _fxResizeObs.disconnect();
   if(window.ResizeObserver){
     _fxResizeObs=new ResizeObserver(_fxResize);
@@ -15266,16 +15329,23 @@ function _startFxCanvas(spec){
   }
   if(_fxRaf){ cancelAnimationFrame(_fxRaf); _fxRaf=null; }
   _fxLast=0; _fxPausedUntil=0;
-  _fxRaf=requestAnimationFrame(_fxFrame);
+  if(!_fxReducedQ.matches) _fxRaf=requestAnimationFrame(_fxFrame);
+}
+// The OS setting flipped while a look runs: stop, or pick the loop back up.
+function _fxReducedChanged(){
+  if(!_fxDraw) return;
+  if(_fxReducedQ && _fxReducedQ.matches){ if(_fxRaf){ cancelAnimationFrame(_fxRaf); _fxRaf=null; } return; }
+  if(!_fxRaf){ _fxLast=0; _fxRaf=requestAnimationFrame(_fxFrame); }
 }
 function _stopFxCanvas(){
   if(_fxRaf){ cancelAnimationFrame(_fxRaf); _fxRaf=null; }
+  if(_fxReducedQ){ _fxReducedQ.removeEventListener('change', _fxReducedChanged); _fxReducedQ=null; }
   if(_fxOnStop) _fxOnStop();
   if(_fxResizeTimer){ clearTimeout(_fxResizeTimer); _fxResizeTimer=null; }
   if(_fxResizeObs){ _fxResizeObs.disconnect(); _fxResizeObs=null; }
   window.removeEventListener('resize', _fxResize);
   _fxDraw=null; _fxOnAlloc=null; _fxOnStop=null;
-  _fxColorVar=''; _fxColor='';
+  _fxColorVar=''; _fxColor=''; _fxMinGap=0;
   _fxCanvas=null; _fxCtx=null; _fxW=0; _fxH=0; _fxPausedUntil=0;
 }
 function _allocMatrixCols(w, h){
@@ -15626,21 +15696,36 @@ function olSetFolded(li, folded){
   li.classList.toggle('collapsed', folded);
   if(li.hasAttribute('aria-expanded')) li.setAttribute('aria-expanded', folded ? 'false' : 'true');
 }
-// Rows a user can reach with the arrow keys: every treeitem not inside a
-// folded branch, in document order.
-function olVisibleRows(pane){
-  return [...pane.querySelectorAll('.ol-node')].filter(li=>{
-    for(let p=li.parentElement && li.parentElement.closest('.ol-node'); p; p=p.parentElement && p.parentElement.closest('.ol-node'))
-      if(p.classList.contains('collapsed')) return false;
-    return true;
-  });
+// Moving between the rows a user can reach with the arrow keys (every treeitem
+// not inside a folded branch), found by stepping through the tree from the
+// current row. Collecting every visible row on each key press walked all rows
+// and each row's ancestors: slow on a large map with a key held down.
+// A row's child list, when it has children and is not folded.
+function olOpenKids(li){
+  if(li.classList.contains('collapsed')) return null;
+  const ul=li.querySelector(':scope > .ol-sub');
+  return ul && ul.firstElementChild ? ul : null;
+}
+function olParentRow(li){ return li.parentElement && li.parentElement.closest('.ol-node'); }
+// The last visible row of li's subtree: li itself when folded or a leaf.
+function olLastVisible(li){
+  for(let ul=olOpenKids(li); ul; ul=olOpenKids(li)) li=ul.lastElementChild;
+  return li;
+}
+function olNextRow(li){
+  const ul=olOpenKids(li); if(ul) return ul.firstElementChild;
+  for(let n=li; n; n=olParentRow(n)) if(n.nextElementSibling) return n.nextElementSibling;
+  return null;
+}
+function olPrevRow(li){
+  return li.previousElementSibling ? olLastVisible(li.previousElementSibling) : olParentRow(li);
 }
 // The keys of the WAI-ARIA tree pattern. Moving selects the node on the canvas
 // too, as a click on the row does, so the outline can drive the map.
 function olKeydown(e){
   const li=e.target.closest && e.target.closest('.ol-node');
   if(!li || e.target!==li || e.altKey || e.ctrlKey || e.metaKey) return;
-  const pane=e.currentTarget, rows=olVisibleRows(pane), i=rows.indexOf(li);
+  const pane=e.currentTarget, top=pane.querySelector('.ol-tree');
   const kidsUl=li.querySelector(':scope > .ol-sub');
   const go=to=>{
     if(!to) return;
@@ -15649,17 +15734,17 @@ function olKeydown(e){
   };
   let handled=true;
   switch(e.key){
-    case 'ArrowDown': go(rows[i+1]); break;
-    case 'ArrowUp':   go(rows[i-1]); break;
-    case 'Home':      go(rows[0]); break;
-    case 'End':       go(rows[rows.length-1]); break;
+    case 'ArrowDown': go(olNextRow(li)); break;
+    case 'ArrowUp':   go(olPrevRow(li)); break;
+    case 'Home':      go(top && top.firstElementChild); break;
+    case 'End':       go(top && top.lastElementChild && olLastVisible(top.lastElementChild)); break;
     case 'ArrowRight':
       if(kidsUl && li.classList.contains('collapsed')){ _olCollapsed.delete(li.dataset.id); olSetFolded(li, false); }
       else if(kidsUl) go(kidsUl.querySelector('.ol-node'));
       break;
     case 'ArrowLeft':
       if(kidsUl && !li.classList.contains('collapsed')){ _olCollapsed.add(li.dataset.id); olSetFolded(li, true); }
-      else go(li.parentElement.closest('.ol-node'));
+      else go(olParentRow(li));
       break;
     case 'Enter': case ' ': select(li.dataset.id,false); centreOn(li.dataset.id); olMarkSelected(pane, li); break;
     default: handled=false;
@@ -17897,7 +17982,14 @@ async function _proceedBoot(){
   if(await consumePendingImport()) return;
   try{ const _mid=new URLSearchParams(location.search).get('map'); if(_mid && await loadMap(_mid)) return; }catch(e){ if(window.MINDSPARK_HOST) throw e; }
   let idx=[];
-  try{ idx=await Store.list(); }catch(e){ if(window.MINDSPARK_HOST) throw e; console.warn('could not list maps; starting with an empty list:', e.message); }
+  try{ idx=await Store.list(); }
+  catch(e){
+    if(window.MINDSPARK_HOST) throw e;
+    // Not "no maps": the list could not be read. Starting a blank map here put
+    // a stray "Central Idea" on the server every time it was briefly down.
+    _bootListFailed(e);
+    return;
+  }
   if(idx && idx.length){
     const ok=await loadMap(idx[0].id);
     if(!ok) createMap();
@@ -17923,6 +18015,33 @@ async function _proceedBoot(){
     }
     createMap();
   }
+}
+
+// Boot could not read the list of maps. Say so, keep an empty canvas, and try
+// again on a back-off and when the connection returns. Once it answers, boot
+// carries on as usual, unless the user has started a map meanwhile: then only
+// the sidebar is refreshed.
+let _bootRetryTimer=0, _bootRetries=0;
+function _bootListFailed(e){
+  console.warn('could not list maps:', e && e.message);
+  if(!_bootRetries){
+    toast('Couldn\u2019t load your maps from the server ('+((e && e.message) || e)+'). Retrying\u2026');
+    window.addEventListener('online', _bootRetryNow);
+  }
+  clearTimeout(_bootRetryTimer);
+  _bootRetryTimer=setTimeout(_bootRetryNow, SAVE_RETRY_MS[Math.min(_bootRetries, SAVE_RETRY_MS.length-1)]);
+  _bootRetries++;
+}
+function _bootRetryNow(){
+  clearTimeout(_bootRetryTimer); _bootRetryTimer=0;
+  let idx;
+  return Store.list().then(list=>{ idx=list; }, e=>{ _bootListFailed(e); })
+    .then(async()=>{
+      if(!idx) return;
+      window.removeEventListener('online', _bootRetryNow);
+      _bootRetries=0;
+      if(map) refreshList(); else await proceedBoot();
+    });
 }
 
 function showSharedPill(editable){

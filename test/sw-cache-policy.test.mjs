@@ -15,22 +15,26 @@ import { dirname, join } from 'node:path';
 import vm from 'node:vm';
 
 const SW = join(dirname(fileURLToPath(import.meta.url)), '..', 'public', 'sw.js');
+// A real FetchEvent has waitUntil(); the events built below mostly name only
+// respondWith, so the listener is given one that records what it was handed.
+const withWaitUntil = fn => ev => fn(ev && !ev.waitUntil ? { ...ev, waitUntil: p => { (ev.kept ||= []).push(p); } } : ev);
 const ORIGIN = 'https://mindspark.test';
 
 /** Evaluate sw.js against stub globals and hand back its listeners. */
 function loadWorker(location = { origin: ORIGIN }, { fetch: netFetch, setTimeout: st = setTimeout } = {}) {
   const listeners = {};
   const cacheStore = new Map();
+  const puts = [];
   const sandbox = {
     URL, Response, console, setTimeout: st, clearTimeout,
     self: {
-      addEventListener: (type, fn) => { listeners[type] = fn; },
+      addEventListener: (type, fn) => { listeners[type] = withWaitUntil(fn); },
       location,
       skipWaiting: async () => {},
       clients: { claim: async () => {} },
     },
     caches: {
-      open: async () => ({ put: async (req, res) => { cacheStore.set(keyOf(req), res); } }),
+      open: async () => ({ put: async (req, res) => { puts.push(keyOf(req)); cacheStore.set(keyOf(req), res); } }),
       match: async (req) => cacheStore.get(keyOf(req)),
       keys: async () => [],
       delete: async () => true,
@@ -40,7 +44,7 @@ function loadWorker(location = { origin: ORIGIN }, { fetch: netFetch, setTimeout
   const keyOf = (req) => (typeof req === 'string' ? new URL(req, ORIGIN).href : req.url);
   vm.createContext(sandbox);
   vm.runInContext(readFileSync(SW, 'utf8'), sandbox);
-  return { listeners, cacheStore, keyOf };
+  return { listeners, cacheStore, keyOf, puts };
 }
 
 /**
@@ -186,7 +190,7 @@ function loadWorkerOffline() {
   const sandbox = {
     URL, Response, console, setTimeout, clearTimeout,
     self: {
-      addEventListener: (type, fn) => { listeners[type] = fn; },
+      addEventListener: (type, fn) => { listeners[type] = withWaitUntil(fn); },
       location: { origin: ORIGIN },
       skipWaiting: async () => {},
       clients: { claim: async () => {} },
@@ -236,5 +240,63 @@ describe('a slow network does not hold the page hostage', () => {
   test('the wait is a few seconds, not the browser\'s own timeout', () => {
     const m = /const NETWORK_WAIT_MS = (\d+);/.exec(readFileSync(SW, 'utf8'));
     assert.ok(m && +m[1] >= 2000 && +m[1] <= 8000, m && m[1]);
+  });
+});
+
+// The worker used to write every response into Cache Storage on every load,
+// unchanged or not, and kept one copy of index.html per ?map=<id> link (#93).
+describe('what the worker writes to its cache', () => {
+  const etagged = (body, tag) => new Response(body, { status: 200, headers: { ETag: tag } });
+  async function load(path, { navigate = false, net, cached } = {}) {
+    const w = loadWorker(undefined, { fetch: async () => net() });
+    if (cached) w.cacheStore.set(cached[0], cached[1]);
+    const url = new URL(path, ORIGIN).href;
+    const ev = { request: { method: 'GET', url, mode: navigate ? 'navigate' : 'cors', headers: { get: () => null }, clone() { return this; } },
+      respondWith: p => { ev.answer = p; } };
+    w.listeners.fetch(ev);
+    const body = await (await ev.answer).text();
+    await Promise.all(ev.kept || []);
+    return { ...w, body, ev };
+  }
+  test('an unchanged file (same ETag) is not written again', async () => {
+    const w = await load('/app.js', { net: () => etagged('NEW', '"v1"'), cached: [ORIGIN + '/app.js', etagged('OLD', '"v1"')] });
+    assert.equal(w.body, 'NEW');
+    assert.deepEqual(w.puts, []);
+  });
+  test('a changed file is', async () => {
+    const w = await load('/app.js', { net: () => etagged('NEW', '"v2"'), cached: [ORIGIN + '/app.js', etagged('OLD', '"v1"')] });
+    assert.deepEqual(w.puts, [ORIGIN + '/app.js']);
+  });
+  test('a response without a validator is stored as before', async () => {
+    const w = await load('/app.js', { net: () => new Response('NEW', { status: 200 }) });
+    assert.deepEqual(w.puts, [ORIGIN + '/app.js']);
+  });
+  test('a navigation is cached under its path, without the query', async () => {
+    const w = await load('/?map=abc123', { navigate: true, net: () => etagged('PAGE', '"p1"') });
+    assert.deepEqual(w.puts, [ORIGIN + '/']);
+  });
+  test('offline, a link with any ?map= opens from that one copy', async () => {
+    const { listeners, cacheStore } = loadWorkerOffline();
+    cacheStore.set(ORIGIN + '/', new Response('PAGE', { status: 200 }));
+    const ev = { request: { method: 'GET', url: ORIGIN + '/?map=other', mode: 'navigate', headers: { get: () => null }, clone() { return this; } },
+      respondWith: p => { ev.answer = p; } };
+    listeners.fetch(ev);
+    assert.equal(await (await ev.answer).text(), 'PAGE');
+  });
+  test('when the cached copy wins the race, the worker is kept alive until the fresh one is stored', async () => {
+    let arrive;
+    const w = loadWorker(undefined, { fetch: () => new Promise(r => { arrive = r; }), setTimeout: fn => { setImmediate(fn); return 1; } });
+    w.cacheStore.set(ORIGIN + '/app.js', new Response('CACHED', { status: 200 }));
+    const ev = { request: { method: 'GET', url: ORIGIN + '/app.js', mode: 'cors', headers: { get: () => null }, clone() { return this; } },
+      respondWith: p => { ev.answer = p; } };
+    w.listeners.fetch(ev);
+    assert.equal(await (await ev.answer).text(), 'CACHED');
+    assert.equal(ev.kept.length, 1, 'waitUntil was given the refresh');
+    let settled = false; ev.kept[0].then(() => { settled = true; });
+    await new Promise(r => setImmediate(r));
+    assert.equal(settled, false, 'still waiting for the network');
+    arrive(new Response('NEW', { status: 200 }));
+    await ev.kept[0];
+    assert.deepEqual(w.puts, [ORIGIN + '/app.js']);
   });
 });

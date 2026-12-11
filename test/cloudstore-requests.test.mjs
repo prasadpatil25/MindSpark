@@ -47,14 +47,15 @@ function loadStore(fetchImpl, store = new Map()) {
 }
 
 /** Minimal Response: CloudStore uses ok/status/json/text, and clone() for the branch read. */
-function res(status, body) {
+function res(status, body, headers = {}) {
   const r = {
     ok: status >= 200 && status < 300,
     status,
+    headers: { get: k => headers[Object.keys(headers).find(h => h.toLowerCase() === k.toLowerCase())] ?? null },
     json: async () => (typeof body === 'string' ? JSON.parse(body) : body),
     text: async () => (typeof body === 'string' ? body : JSON.stringify(body ?? '')),
   };
-  r.clone = () => res(status, body);
+  r.clone = () => res(status, body, headers);
   return r;
 }
 
@@ -121,9 +122,13 @@ describe('CloudStore over GitLab', () => {
         }],
       [(m, u) => u.startsWith(COMMITS + '?'),
         () => res(200, [{ id: 'C1', created_at: '2024-05-01T10:00:00Z', title: 't', message: 'MindSpark: update' }])],
+      // Paged as GitLab pages it: per_page entries, X-Next-Page empty on the last.
       [(m, u) => u.startsWith(PROJECT + '/repository/tree'),
-        () => res(200, Object.keys(existing).filter(p => p.startsWith('maps/'))
-          .map(p => ({ type: 'blob', name: p.slice(5) })))],
+        (m, u) => {
+          const q = new URL(u).searchParams, per = Number(q.get('per_page')) || 20, page = Number(q.get('page')) || 1;
+          const all = Object.keys(existing).filter(p => p.startsWith('maps/')).map(p => ({ type: 'blob', name: p.slice(5) }));
+          return res(200, all.slice((page - 1) * per, page * per), { 'X-Next-Page': page * per < all.length ? String(page + 1) : '' });
+        }],
     ]);
     return { ...nn, state };
   }
@@ -293,6 +298,22 @@ describe('CloudStore over GitLab', () => {
     assert.equal(await CloudStore.restoreOrphans(orphans), 1);
   });
 
+  // A page of the tree holds at most 100 entries; recovery used to read only
+  // the first, so in a repository of more than 100 maps whose index was lost,
+  // every map past the hundredth stayed lost (#88).
+  test('orphan recovery reads every page of the tree', async () => {
+    const files = {};
+    for (let i = 0; i < 230; i++) files[`maps/m${i}.json`] = JSON.stringify({ id: 'm' + i, title: 'M' + i });
+    const { log, fetchImpl } = gitlabNet(files);
+    const { CloudStore } = loadStore(fetchImpl);
+    await CloudStore.login('glpat-secret', 'gitlab', 'https://gitlab.com');
+    log.length = 0;
+
+    assert.equal((await CloudStore._listMapFiles()).length, 230);
+    const pages = log.filter(c => c.url.includes('/repository/tree')).map(c => new URL(c.url).searchParams.get('page'));
+    assert.deepEqual(pages, [null, '2', '3']);
+  });
+
   // ---- session refresh --------------------------------------------------------
   // A PKCE sign-in yields an access token that GitLab expires after two hours
   // and a refresh token that outlives it. Without using the latter, every call
@@ -365,6 +386,46 @@ describe('CloudStore over GitLab', () => {
     assert.deepEqual(maps.map(m => m && m.id), ['a', 'b', 'c'], 'every read completes');
     assert.equal(tokenCalls(log).length, 1, 'one refresh for the whole burst');
     assert.equal(CloudStore.token, 'glat-2');
+  });
+
+  // Two tabs share the stored pair but not the in-tab memo. When both see the
+  // 401 together, both send the same refresh token; GitLab honours one and
+  // refuses the other. The refused tab used to end the session, wiping the pair
+  // the other tab had just stored and signing both out (#85).
+  test('two tabs refreshing at once: the refused one adopts the other tab\'s token', async () => {
+    const store = new Map();
+    const { log, fetchImpl, auth } = expiringNet({ 'maps/a.json': '{"id":"a"}' });
+    const { CloudStore: tabA } = loadStore(fetchImpl, store);
+    await tabA.login('glat-1', 'gitlab', 'https://gitlab.com', undefined, { token: 'glrt-1', clientId: 'cid-1' });
+    const { CloudStore: tabB } = loadStore(fetchImpl, store);
+    assert.equal(await tabB.tryInit(), true);
+    let told = 0; tabA.onSessionExpired = tabB.onSessionExpired = () => { told++; };
+    auth.valid = 'expired-elsewhere';
+    log.length = 0;
+
+    const [a, b] = await Promise.all([tabA.get('a'), tabB.get('a')]);
+
+    assert.deepEqual([a && a.id, b && b.id], ['a', 'a'], 'both reads complete');
+    assert.equal(tokenCalls(log).length, 2, 'both tabs did send a grant');
+    assert.equal(told, 0, 'nobody is signed out');
+    assert.equal(tabA.token, 'glat-2'); assert.equal(tabB.token, 'glat-2');
+    assert.equal(store.get('mindspark:gitlab:token'), 'glat-2', 'the stored pair survives');
+    assert.deepEqual(JSON.parse(store.get('mindspark:gitlab:refresh')), { token: 'glrt-2', clientId: 'cid-1' });
+  });
+
+  test('a tab whose token another tab already refreshed sends no grant at all', async () => {
+    const store = new Map();
+    const { log, fetchImpl, auth } = expiringNet({ 'maps/a.json': '{"id":"a"}' });
+    const { CloudStore: tabA } = loadStore(fetchImpl, store);
+    await tabA.login('glat-1', 'gitlab', 'https://gitlab.com', undefined, { token: 'glrt-1', clientId: 'cid-1' });
+    const { CloudStore: tabB } = loadStore(fetchImpl, store);
+    await tabB.tryInit();
+    auth.valid = 'expired-elsewhere';
+    await tabA.get('a');                      // tab A refreshes first
+    log.length = 0;
+    assert.equal((await tabB.get('a')).id, 'a');
+    assert.equal(tokenCalls(log).length, 0);
+    assert.equal(tabB.token, 'glat-2');
   });
 
   test('a refused refresh ends the session: storage is cleared and the app is told why', async () => {

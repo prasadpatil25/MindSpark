@@ -170,6 +170,7 @@ All optional, set as environment variables:
 | `ACCESS_TOKEN` | *(none)*            | Require a token. Open `http://host:port/?token=<it>` once per browser (it becomes a cookie), or send `Authorization: Bearer <it>` |
 | `ALLOWED_HOSTS` | *(none)*           | Extra host names to answer to, comma-separated - e.g. `maps.example.com` behind a reverse proxy. Loopback names and IP addresses always work |
 | `MAX_BODY_MB` | `32`                 | Largest map a save may send. Bigger saves are refused with a clear message, not dropped |
+| `VERSION_WINDOW_SECONDS` | `60`      | Saves this close together update one version in a map's history instead of adding one |
 
 ```bash
 PORT=8080 DB_PATH=/var/lib/mindspark/db.sqlite node server.js
