@@ -803,6 +803,20 @@
     --shadow-lg:0 12px 40px rgba(74,58,50,.16);
     --teal-fg:#000000; --accent-text:color-mix(in srgb, var(--accent) 95%, var(--ink)); --teal-text:#ae5004; --danger:#b43528; --warn:#8d5e00; --ok:#187533;
   }
+:root[data-theme="convocation"]{   /* Convocation: ivory paper, indigo ink, antique gold */
+    --toolbar-bg:#1c2350; --toolbar-text:#fbf7ee;
+    --paper:#fbf7ee; --paper-2:#f3ebd8; --ink:#1f2a5a; --ink-soft:#5b6390;
+    --line:#e6dcc5; --line-2:#d6c8a8;
+    --accent:#9a6d0b; --accent-deep:#7a5508; --teal:#2f3f8f;
+    --chrome:#f8f2e4; --chrome-edge:#e6dcc5;
+    --node-bg:#ffffff; --node-ink:#1f2a5a;
+    --canvas-dot:#e6dcc5;
+    --stage-glow:rgba(154,109,11,.06);
+    --link:#2f3f8f;
+    --shadow:0 1px 3px rgba(31,42,90,.10),0 8px 24px rgba(31,42,90,.08);
+    --shadow-lg:0 12px 40px rgba(31,42,90,.16);
+    --accent-fg:#ffffff; --teal-fg:#ffffff; --accent-text:color-mix(in srgb, var(--accent) 75%, var(--ink)); --danger:#b43528; --warn:#8d5e00; --ok:#187533;
+  }
 :root[data-theme="azure-horizon"]{   /* Azure Horizon */
     --toolbar-bg:#e8f4ff; --toolbar-text:#0a1420;
     --paper:#0a1420; --paper-2:#121e30; --ink:#c0d8f0; --ink-soft:#97adc2;
@@ -3049,6 +3063,75 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
       linear-gradient(var(--accent),var(--accent)) 0 100%/1px 9px no-repeat,
       linear-gradient(var(--accent),var(--accent)) 100% 100%/9px 1px no-repeat,
       linear-gradient(var(--accent),var(--accent)) 100% 100%/1px 9px no-repeat;
+  }
+
+/* ===== "Research Scholar" look - the thesis draft ===== */
+  /* A typeset draft rather than an exam booklet: a book serif, a single margin
+     rule with line-number ticks beside it (a review copy numbers its lines,
+     with a longer tick every fifth), and per 520px "page" a running-header
+     rule and the short footnote rule LaTeX sets above the notes. Chrome is
+     hairline and nearly square, panel headings are small caps and the
+     minimap is ruled like a booktabs table: heavier rules top and bottom,
+     none down the sides.
+     No palette, no .node shape and no branch style - colour belongs to Colour
+     Theme and card/branch shape belongs to Map Style, as in every other look. */
+  :root[data-look="research-scholar"]{ --sans:"Source Serif 4",Georgia,serif; --serif:"Source Serif 4",Georgia,serif; }
+  /* The page is drawn on .page-layer, not on .stage, so it can follow the map
+     up and down: a stage background could only move by repainting the whole
+     stage on every pan step. The stage itself is plain paper. */
+  :root[data-look="research-scholar"] .stage{ background-image:none; background-color:var(--paper); }
+  /* One page (520px, PAN_LAYERS in app.js) taller than the stage and starting
+     one page above it, so the translate applyView() gives it, always within
+     [0, 520), never uncovers an edge. Promoted and contained like the other
+     look layers. It follows the user's own drag rather than animating, so
+     unlike them it stays visible under prefers-reduced-motion. */
+  .page-layer{
+    position:absolute; left:0; right:0; top:-520px; height:calc(100% + 520px);
+    pointer-events:none; z-index:0; display:none;
+    will-change:transform; contain:paint;
+  }
+  /* Five layers, topmost first: the margin rule, the footnote rule, the
+     running header, the fifth-line ticks, the line ticks. All of them fade
+     to transparent (test/stage-theme-fade.test.mjs), and drawLookBg() paints
+     the same positions for the PNG export. */
+  :root[data-look="research-scholar"] .page-layer{
+    display:block;
+    background-image:
+      linear-gradient(90deg, transparent 0 72px, color-mix(in srgb, var(--accent) 30%, transparent) 72px 73px, transparent 73px),
+      linear-gradient(180deg, transparent 0 467px, color-mix(in srgb, var(--ink) 30%, transparent) 467px 468px, transparent 468px),
+      linear-gradient(180deg, transparent 0 43px, color-mix(in srgb, var(--line) 90%, transparent) 43px 44px, transparent 44px),
+      linear-gradient(180deg, transparent 0 129px, color-mix(in srgb, var(--ink) 22%, transparent) 129px 130px, transparent 130px),
+      linear-gradient(180deg, transparent 0 25px, color-mix(in srgb, var(--ink) 14%, transparent) 25px 26px, transparent 26px);
+    background-size:100% 100%, 160px 520px, 100% 520px, 12px 130px, 6px 26px;
+    background-position:0 0, 73px 0, 0 0, 56px 0, 62px 0;
+    background-repeat:no-repeat, repeat-y, repeat, repeat-y, repeat-y;
+  }
+  /* Hairline chrome. As in the other looks, no rule below declares background
+     or color: test/color-contrast.test.mjs measures the winning pair through
+     the cascade. Borders, radii and type only. */
+  :root[data-look="research-scholar"] .nodebar{ border-radius:4px; border:1px solid var(--line-2); box-shadow:var(--shadow); }
+  :root[data-look="research-scholar"] .vf-card{ border-radius:4px; border:1px solid var(--line-2); }
+  :root[data-look="research-scholar"] .vf-card h2{ font-variant:small-caps; letter-spacing:0.04em; font-weight:600; }
+  :root[data-look="research-scholar"] .row-pop,
+  :root[data-look="research-scholar"] .picker,
+  :root[data-look="research-scholar"] .donate-card,
+  :root[data-look="research-scholar"] .export-pop,
+  :root[data-look="research-scholar"] .tpl-pop{ border-radius:4px; border:1px solid var(--line-2); }
+  :root[data-look="research-scholar"] .search-wrap{ border-radius:4px; border:1px solid var(--line-2); }
+  /* A toast reads as a margin note: hairline box, accent rule down the left. */
+  :root[data-look="research-scholar"] .toast{ border-radius:2px; border:1px solid var(--line-2); border-left:3px solid var(--accent); }
+  :root[data-look="research-scholar"] .new-map{ border:1px dashed var(--ink-soft); border-radius:4px; }
+  /* The breadcrumb is a section reference: a section sign in front, the
+     current section in italics, a thin chevron between. */
+  :root[data-look="research-scholar"] .breadcrumb{ border-radius:3px; box-shadow:none; border:1px solid var(--line-2); }
+  :root[data-look="research-scholar"] .breadcrumb::before{ content:"\00a7"; font-size:13px; margin:0 3px 0 4px; }
+  :root[data-look="research-scholar"] .breadcrumb .bc-crumb{ border-radius:2px; }
+  :root[data-look="research-scholar"] .breadcrumb .bc-crumb.current{ font-style:italic; font-weight:600; }
+  /* The minimap is ruled like a booktabs table. */
+  :root[data-look="research-scholar"] .minimap{
+    border-radius:0; border:none;
+    border-top:1.5px solid var(--ink); border-bottom:1.5px solid var(--ink);
+    box-shadow:none;
   }
 
 /* A sonar ping, because the static rings above are a DIAGRAM of sonar rather

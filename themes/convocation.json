@@ -1,0 +1,27 @@
+{
+  "v": 1,
+  "id": "convocation",
+  "name": "Convocation",
+  "vars": {
+    "--toolbar-bg": "#1c2350",
+    "--toolbar-text": "#fbf7ee",
+    "--paper": "#fbf7ee",
+    "--paper-2": "#f3ebd8",
+    "--ink": "#1f2a5a",
+    "--ink-soft": "#5b6390",
+    "--line": "#e6dcc5",
+    "--line-2": "#d6c8a8",
+    "--accent": "#9a6d0b",
+    "--accent-deep": "#7a5508",
+    "--teal": "#2f3f8f",
+    "--chrome": "#f8f2e4",
+    "--chrome-edge": "#e6dcc5",
+    "--node-bg": "#ffffff",
+    "--node-ink": "#1f2a5a",
+    "--canvas-dot": "#e6dcc5",
+    "--stage-glow": "rgba(154,109,11,.06)",
+    "--link": "#2f3f8f",
+    "--shadow": "0 1px 3px rgba(31,42,90,.10),0 8px 24px rgba(31,42,90,.08)",
+    "--shadow-lg": "0 12px 40px rgba(31,42,90,.16)"
+  }
+}

@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { extractConst, extractFunction } from './helpers/load-app-fns.mjs';
+import { extractConst, extractFunction, loadFns } from './helpers/load-app-fns.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const APP = readFileSync(join(ROOT, 'public', 'app.js'), 'utf8');
@@ -48,13 +48,21 @@ function lookCssBytes(id) {
   return bytes;
 }
 
-/** Looks whose CSS actually gives .stage a texture - only those need painting. */
+/** Looks whose CSS actually gives .stage a texture - only those need painting.
+ *  The texture can sit on .stage itself or on a layer the look mounts over it
+ *  (LOOK_FX): the Research Scholar page is drawn on one so it can follow the
+ *  pan, and its PNG export still has to carry it. */
+const LOOK_FX = extractConst('LOOK_FX');
 function looksWithStageTexture() {
-  return LOOKS.map(l => l.id).filter(id => {
-    const at = CSS.indexOf(`:root[data-look="${id}"] .stage{`);
+  const textured = sel => {
+    const at = CSS.indexOf(sel);
     if (at === -1) return false;
-    return CSS.slice(at, CSS.indexOf('\n  }', at)).includes('background-image');
-  });
+    const body = CSS.slice(at, CSS.indexOf('}', at));
+    return /background-image\s*:(?!\s*none\s*;)/.test(body);
+  };
+  return LOOKS.map(l => l.id).filter(id =>
+    textured(`:root[data-look="${id}"] .stage{`) ||
+    (LOOK_FX[id] || []).some(cls => textured(`:root[data-look="${id}"] .${cls}{`)));
 }
 
 // Empty, and it should stay that way: every look that textures .stage now
@@ -422,5 +430,113 @@ describe('every look stays cheap enough to ship', () => {
       'Put the image in public/ as a real .png or .webp and reference it by URL: img-src allows ' +
       "'self', it loads only for the look that uses it, and it stays out of the bundle everyone " +
       'downloads.\n' + sizes.map(([id, b]) => `  ${id}: ${(b / 1024).toFixed(1)} KB`).join('\n'));
+  });
+});
+
+// The Research Scholar gutter follows the map up and down. It does that by
+// moving a layer one page taller than the stage with a transform, which the
+// compositor handles, instead of shifting a stage background, which repaints
+// the whole stage on every pan step. Four things have to agree on the page
+// height: PAN_LAYERS, the layer's CSS box, its pattern, and the PNG painter.
+describe('a look layer that follows the pan', () => {
+  const PAN_LAYERS = extractConst('PAN_LAYERS');
+  const { panLayerOffset } = loadFns(['panLayerOffset']);
+  const rule = sel => {
+    const at = CSS.indexOf(sel);
+    assert.notEqual(at, -1, `${sel} is gone`);
+    return CSS.slice(at, CSS.indexOf('}', at));
+  };
+
+  test('the offset tracks the pan and always stays within one period', () => {
+    assert.equal(panLayerOffset(0, 520), 0);
+    assert.equal(panLayerOffset(30, 520), 30, 'the map moved down 30px, so the page does too');
+    assert.equal(panLayerOffset(-30, 520), 490, 'moving up wraps rather than uncovering the top edge');
+    assert.equal(panLayerOffset(1050, 520), 10);
+    assert.equal(panLayerOffset(-1050, 520), 510);
+    assert.equal(panLayerOffset(12.5, 520), 12.5, 'fractional pans are kept, so the ticks do not jitter');
+    assert.equal(panLayerOffset(99, 0), 0, 'no period means no movement');
+    for (let y = -2000; y <= 2000; y += 37) {
+      const o = panLayerOffset(y, 520);
+      assert.ok(o >= 0 && o < 520, `offset ${o} for a pan of ${y} is outside [0, 520)`);
+      assert.equal(((o - y) % 520 + 520) % 520, 0, `offset ${o} is not the pan ${y} modulo a page`);
+    }
+  });
+
+  test('every layer that follows the pan is one a look mounts', () => {
+    const mounted = Object.values(LOOK_FX).flat();
+    for (const cls of Object.keys(PAN_LAYERS)) {
+      assert.ok(mounted.includes(cls), `PAN_LAYERS names ${cls}, which no LOOK_FX entry mounts`);
+      assert.ok(PAN_LAYERS[cls] > 0, `${cls} needs a positive period`);
+    }
+    assert.deepEqual(LOOK_FX['research-scholar'], ['page-layer']);
+  });
+
+  test('the layer is one period taller than the stage, so no offset uncovers an edge', () => {
+    const page = PAN_LAYERS['page-layer'];
+    const box = rule('.page-layer{');
+    assert.match(box, new RegExp(`top:-${page}px`), 'the layer starts one page above the stage');
+    assert.match(box, new RegExp(`height:calc\\(100% \\+ ${page}px\\)`), 'and is one page taller');
+    assert.match(box, /will-change:\s*transform/, 'promoted, so the transform is composited');
+    assert.match(box, /contain:\s*paint/);
+    assert.match(box, /pointer-events:\s*none/, 'the layer must never take a click meant for the canvas');
+    // The pattern repeats every page: the per-page layers are page-tall tiles,
+    // and the tick periods divide a page, so a wrap at the page is seamless.
+    const look = rule(':root[data-look="research-scholar"] .page-layer{');
+    const sizes = look.match(/background-size:([^;]+);/)[1].split(',').map(s => s.trim());
+    for (const s of sizes) {
+      const h = s.split(/\s+/)[1];
+      if (h === '100%') continue;
+      assert.equal(page % parseInt(h, 10), 0, `a ${h} tile does not divide a ${page}px page, so the wrap would jump`);
+    }
+    assert.ok(sizes.some(s => s.endsWith(` ${page}px`)), 'the header and footnote rules repeat once per page');
+  });
+
+  test('the layer follows a pan but is not hidden as motion', () => {
+    const view = extractFunction('applyView');
+    assert.match(view, /_syncPanLayer\(\)/, 'every pan, zoom and animated move goes through applyView');
+    const sync = extractFunction('_syncPanLayer');
+    assert.match(sync, /translate3d\(0,/, 'vertical only: the gutter stays pinned to the left edge');
+    assert.ok(!/backgroundPosition|background-position/.test(sync), 'a background shift would repaint the stage');
+    assert.match(extractFunction('_syncLookFx'), /PAN_LAYERS\[/, 'mounting the look finds its pan layer');
+    // It moves only when the user moves the map, so reduced motion keeps it.
+    const reduced = CSS.slice(CSS.indexOf('@media (prefers-reduced-motion: reduce){\n  .wave-layer'));
+    assert.ok(!/\.page-layer/.test(reduced.slice(0, reduced.indexOf('}\n}') + 3)),
+      'the page layer is not an animation and should stay under prefers-reduced-motion');
+  });
+
+  test('the PNG export anchors the page to the map the way the screen does', () => {
+    const at = APP.indexOf("look==='research-scholar'");
+    const branch = APP.slice(at, APP.indexOf('} else', at));
+    assert.match(branch, /PAN_LAYERS\['page-layer'\]/, 'the painter reads the page height from the same table');
+    assert.match(branch, /panLayerOffset\(pad - miny, page, 1\)/,
+      'and anchors it to map y=0, as the pan does, snapped to whole pixels so the rules stay sharp');
+  });
+
+  // A pan is usually fractional, and a 1px rule moved by part of a pixel is
+  // drawn across two device rows: soft, and flickering during a drag. The
+  // offset is snapped to the device pixel grid, whatever the display scaling.
+  test('the offset lands on whole device pixels at every display scaling', () => {
+    for (const dpr of [1, 1.25, 1.5, 2, 3]) {
+      for (let y = -1500; y <= 1500; y += 13.37) {
+        const o = panLayerOffset(y, 520, dpr);
+        assert.ok(o >= 0 && o < 520, `dpr ${dpr}: offset ${o} for a pan of ${y} is outside [0, 520)`);
+        const device = o * dpr;
+        assert.ok(Math.abs(device - Math.round(device)) < 1e-9,
+          `dpr ${dpr}: offset ${o} is ${device} device pixels, between two rows`);
+        // Snapping moves the page by at most half a device pixel from the map.
+        const exact = panLayerOffset(y, 520);
+        const drift = Math.min(Math.abs(o - exact), 520 - Math.abs(o - exact));
+        assert.ok(drift <= 0.5 / dpr + 1e-9, `dpr ${dpr}: snapping moved the page ${drift}px off the map`);
+      }
+    }
+    assert.equal(panLayerOffset(570.675, 520, 1), 51, 'the pan measured in the browser snaps to a whole pixel');
+    assert.equal(panLayerOffset(570.675, 520, 2), 50.5, 'and to a half pixel on a 2x display');
+    assert.equal(panLayerOffset(519.8, 520, 1), 0, 'a snap that reaches a whole page is the same picture as 0');
+    assert.equal(panLayerOffset(570.675, 520), 50.674999999999955, 'without a dpr the offset is exact, as before');
+  });
+
+  test('the screen snaps with the display scaling', () => {
+    assert.match(extractFunction('_syncPanLayer'), /panLayerOffset\(view\.y, _panPeriod, window\.devicePixelRatio\|\|1\)/,
+      'the transform has to be snapped to this display\'s pixel grid');
   });
 });

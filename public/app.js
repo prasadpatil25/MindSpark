@@ -1942,8 +1942,38 @@ const _zoomSliderEl=$('#zoomSlider'), _mmEl=$('#minimap'), _breadcrumbEl=$('#bre
 /* ============================================================
    RENDER
    ============================================================ */
+// A look layer that follows the map up and down (the Research Scholar gutter,
+// PAN_LAYERS below). _syncLookFx() sets it when the look mounts its layers, and
+// applyView() moves it because every pan, zoom and animated move goes through
+// there. Vertical only: the gutter stays pinned to the left edge as a code
+// editor's does, and the spacing never scales, so the hairlines stay crisp.
+// One transform on a promoted layer, so the compositor moves it and nothing
+// repaints; a background-position here would repaint the whole stage per pan
+// step. Declared ahead of the first applyView() so a boot-time call never
+// reaches it in its temporal dead zone.
+let _panLayer=null, _panPeriod=0;
+// How far to shift a layer whose pattern repeats every `period` px so it tracks
+// a pan of `y`: always in [0, period), so a layer one period taller than the
+// stage covers it at every offset.
+// `dpr` snaps the result to whole device pixels. A pan is usually fractional
+// (view.y of 570.67 is ordinary), and a 1px rule moved by a fraction of a pixel
+// is drawn across two rows: softer, and flickering while the map is dragged.
+// The screen passes devicePixelRatio; the PNG export passes 1, because its
+// canvas is scaled and draws in whole CSS pixels. A snap that rounds up to a
+// whole period is the same picture as 0, so it is reported as 0.
+function panLayerOffset(y, period, dpr){
+  if(!(period>0)) return 0;
+  const o=((y % period) + period) % period;
+  if(!(dpr>0)) return o;
+  const snapped=Math.round(o*dpr)/dpr;
+  return snapped>=period ? 0 : snapped;
+}
+function _syncPanLayer(){
+  if(_panLayer) _panLayer.style.transform='translate3d(0,'+panLayerOffset(view.y, _panPeriod, window.devicePixelRatio||1)+'px,0)';
+}
 function applyView(){
   viewport.style.transform=`translate(${view.x}px,${view.y}px) scale(${view.k})`;
+  _syncPanLayer();
   if(zoomVal) zoomVal.textContent=Math.round(view.k*100)+'%';
   if(_zoomSliderEl) _zoomSliderEl.value=Math.round(Math.min(300,Math.max(10,view.k*100)));
   // Keep the (in-viewport) node toolbar at a constant on-screen size AND a
@@ -11982,7 +12012,7 @@ function exportMarkdown(toClipboard, rich){
 // and a linked one both live on nodes), and fonts are the same Google set the
 // app itself loads. No connect-src: the viewer never makes a fetch.
 const STANDALONE_CSP = "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:; img-src data: blob: http: https:; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
-const STANDALONE_FONT_LINKS = '<link rel="preconnect" href="https://fonts.googleapis.com">\n<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>\n<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600;9..144,900&family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,700&family=Caveat:wght@500;700&family=Nunito:ital,wght@0,400;0,700;1,400;1,700&family=JetBrains+Mono:wght@400;700&family=Fredoka:wght@400;600&family=Oswald:wght@400;600&family=Roboto+Condensed:wght@400;600&family=Space+Mono:wght@400;700&family=Space+Grotesk:wght@400;500;700&family=Quicksand:wght@400;600;700&family=Anek+Latin:wght@400..800&display=swap" rel="stylesheet">';
+const STANDALONE_FONT_LINKS = '<link rel="preconnect" href="https://fonts.googleapis.com">\n<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>\n<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600;9..144,900&family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,700&family=Caveat:wght@500;700&family=Nunito:ital,wght@0,400;0,700;1,400;1,700&family=JetBrains+Mono:wght@400;700&family=Fredoka:wght@400;600&family=Oswald:wght@400;600&family=Roboto+Condensed:wght@400;600&family=Space+Mono:wght@400;700&family=Space+Grotesk:wght@400;500;700&family=Quicksand:wght@400;600;700&family=Anek+Latin:wght@400..800&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&display=swap" rel="stylesheet">';
 const STANDALONE_VIEWER_CSS = `
 html,body{margin:0;height:100%;overflow:hidden}
 body.standalone-viewer{background:var(--paper);color:var(--ink);font-family:var(--sans)}
@@ -12859,6 +12889,29 @@ async function exportPNG(opts){
       ctx.beginPath(); ctx.moveTo(64.5,0); ctx.lineTo(64.5,H); ctx.stroke();
       ctx.globalAlpha=0.18;
       ctx.beginPath(); ctx.moveTo(68.5,0); ctx.lineTo(68.5,H); ctx.stroke();
+      ctx.globalAlpha=1;
+    } else if(look==='research-scholar'){
+      // Thesis draft, the five layers .page-layer paints, at the same stops:
+      // line ticks every 26px (x 62-68) and a longer one every 130px (x 56-68),
+      // the running-header rule at 43px of each page, the footnote rule at
+      // 467px from x 73 to 233, and the margin rule at x 72. Alphas match the
+      // CSS mix percentages so the PNG is no heavier than the screen.
+      // On screen the pattern follows the map vertically (_syncPanLayer), so
+      // here it is anchored the same way: to map y=0, which sits at pad-miny
+      // in this image. Snapped to whole pixels (dpr 1): a layout can leave
+      // miny fractional, and every rule below would then blur across two rows.
+      const inkCol = css('--ink') || themeInk;
+      const page = PAN_LAYERS['page-layer'];
+      const y0 = panLayerOffset(pad - miny, page, 1);
+      const first = (stop, period) => panLayerOffset(y0 + stop, period);
+      const hline = (y, x0, x1) => { ctx.beginPath(); ctx.moveTo(x0,y+0.5); ctx.lineTo(x1,y+0.5); ctx.stroke(); };
+      ctx.lineWidth=1; ctx.strokeStyle=inkCol;
+      ctx.globalAlpha=0.14; for(let y=first(25,26); y<H; y+=26) hline(y, 62, 68);
+      ctx.globalAlpha=0.22; for(let y=first(129,130); y<H; y+=130) hline(y, 56, 68);
+      ctx.strokeStyle=lineColor; ctx.globalAlpha=0.9; for(let y=first(43,page); y<H; y+=page) hline(y, 0, W);
+      ctx.strokeStyle=inkCol; ctx.globalAlpha=0.30; for(let y=first(467,page); y<H; y+=page) hline(y, 73, 233);
+      ctx.strokeStyle=accentColor; ctx.globalAlpha=0.30;
+      ctx.beginPath(); ctx.moveTo(72.5,0); ctx.lineTo(72.5,H); ctx.stroke();
       ctx.globalAlpha=1;
     } else {
       // office / default - dot grid
@@ -14538,7 +14591,8 @@ const THEMES = [
   {id:'quantum-violet',   name:'Quantum<br>Violet', swatch:['#0e0a18','#18122a','#8b5cf6']},
   {id:'copper-rust',      name:'Copper<br>Rust',   swatch:['#16120e','#241a12','#ea580c']},
   {id:'lunar-silver',     name:'Lunar<br>Silver',  swatch:['#0e1014','#181c22','#94a3b8']},
-  {id:'xmind-light',     name:'XMind<br>Light',  swatch:['#f5f5f5','#ffffff','#e86839']}
+  {id:'xmind-light',     name:'XMind<br>Light',  swatch:['#f5f5f5','#ffffff','#e86839']},
+  {id:'convocation',     name:'Convocation',     swatch:['#fbf7ee','#f3ebd8','#9a6d0b']}
 ];
 // Shown in their own dedicated panel section, not mixed into the regular
 // colour-theme grid above. Deliberately a different kind of thing from
@@ -14567,6 +14621,7 @@ const LOOKS = [
   {id:'mathematician', name:'a Math<br>Expert', font:'"Cambria",Cambria,"Cambria Math",Georgia,serif'},
   {id:'matrix',       name:'in the<br>Matrix',     font:'"Courier New",monospace'},
   {id:'iitian',       name:'an<br>IITian',    font:'"Anek Latin",system-ui,sans-serif'},
+  {id:'research-scholar', name:'a Research<br>Scholar', font:'"Source Serif 4",Georgia,serif'},
 ];
 const MAP_STYLES = [
   {id:'modern',  name:'Modern',  desc:'Soft cards, curved branches'},
@@ -14721,6 +14776,7 @@ const LOOK_CONFIG_DEFAULTS = {
   mathematician:{ font:'"Cambria",Cambria,"Cambria Math",Georgia,serif', nodeSize:1, radius:14 },
   matrix:       { font:'"Courier New",monospace',                       nodeSize:1, radius:4  },
   iitian:       { font:'"Anek Latin",system-ui,sans-serif',             nodeSize:1, radius:6  },
+  'research-scholar':{ font:'"Source Serif 4",Georgia,serif',           nodeSize:1, radius:4  },
 };
 const LOOK_CONFIG_BOUNDS = { nodeSize:[0.8,1.6], radius:[0,60] };
 // Repairs rather than rejects, like validateStyleConfig: numbers are clamped
@@ -14861,6 +14917,7 @@ const THEME_CONFIG_DEFAULTS = {
   'copper-rust':      { paper:'#16120e',  ink:'#e0d0c0', accent:'#ea580c', nodeBg:'#241a12', line:'#3a2a1e', glow:'rgba(234,88,12,.08)' },
   'lunar-silver':     { paper:'#0e1014',  ink:'#c8d0d8', accent:'#94a3b8', nodeBg:'#181c22', line:'#2a3038', glow:'rgba(148,163,184,.06)' },
   'xmind-light':     { paper:'#f5f5f5',  ink:'#2d3436', accent:'#e86839', nodeBg:'#ffffff', line:'#dfe6e9', glow:'rgba(255,255,255,.6)' },
+  'convocation':     { paper:'#fbf7ee',  ink:'#1f2a5a', accent:'#9a6d0b', nodeBg:'#ffffff', line:'#e6dcc5', glow:'rgba(154,109,11,.06)' },
 };
 const THEME_CONFIG_BOUNDS = { color:[0,40] };
 // The six knobs and the CSS variable each one drives. One table: applying,
@@ -15489,7 +15546,12 @@ async function applyGrootFace(){
 // prefers-reduced-motion hides the layers in CSS, and the canvas loop stops to
 // match.
 // LOOK_FX maps a look to the layer classes it mounts, top-most first.
-const LOOK_FX = { sailboat:['wave-layer','wave-layer-mid','wave-layer-far','swell-layer'], matrix:['matrix-rain'], mountain:['mountain-layer'], studio:['studio-layer'] };
+const LOOK_FX = { sailboat:['wave-layer','wave-layer-mid','wave-layer-far','swell-layer'], matrix:['matrix-rain'], mountain:['mountain-layer'], studio:['studio-layer'], 'research-scholar':['page-layer'] };
+// Layers that follow the map vertically instead of animating, and the period
+// their pattern repeats at: one thesis "page" for the Research Scholar gutter.
+// The CSS layer is this much taller than the stage, and the PNG painter anchors
+// its pattern with the same number, so the three cannot disagree.
+const PAN_LAYERS = { 'page-layer':520 };
 let _fxEl=null, _fxEls=[], _fxLayers=null;
 // ---- Shared canvas plumbing (every animated look) ----
 // DPR sizing, the pause window that absorbs the 220ms side transition,
@@ -15814,6 +15876,7 @@ function _syncLookFx(){
   if(layers === _fxLayers) return;               // nothing to do on most look changes
   _stopFxCanvas();                               // safe even when nothing was running
   _fxEls.forEach(el=>el.remove()); _fxEls=[]; _fxEl=null;
+  _panLayer=null; _panPeriod=0;
   _fxLayers = layers;
   if(layers){
     // One look can mount several layers: the sailboat has three boats (near,
@@ -15832,6 +15895,10 @@ function _syncLookFx(){
       _fxEls.push(_fxEl);
     });
     _fxEl=_fxEls[0];                             // top-most layer, the canvas host
+    // A layer that follows the pan starts where the map already is.
+    _panLayer=_fxEls.find(el=>PAN_LAYERS[el.className]) || null;
+    _panPeriod=_panLayer ? PAN_LAYERS[_panLayer.className] : 0;
+    _syncPanLayer();
     const cls=_fxLayers[0];
     const spec=CANVAS_FX[cls];
     if(spec){
