@@ -132,6 +132,36 @@ const ServerStore = {
     }
     this._rev.delete(id);
   },
+  // Folders, matching CloudStore's shape. The server does the moving: deleting a
+  // folder re-files its maps (and child folders) up a level in the same
+  // transaction that removes the row, so nothing is left half-moved and there is
+  // no tombstone to resolve later as there is in cloud mode.
+  // Throws when the server cannot answer, like list(): an empty folder list is a
+  // fact about the user's maps, and drawing every map at the top level on a
+  // hiccup would say something false about their collection.
+  async listFolders(){ return this._j('api/folders'); },
+  async saveFolder(folder){
+    if(!folder || !folder.id) throw new Error('A folder needs an id');
+    // The same check both stores use, over the server's list. The server refuses
+    // the same moves, so this only decides who says it first.
+    const problem=folderMoveError(await this.listFolders(), folder.id, folder.parentId || null);
+    if(problem) throw new Error(problem);
+    await this._j('api/folders',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({id:folder.id, name:folder.name, parentId:folder.parentId || null, updated:Date.now()})});
+    return folder;
+  },
+  // Returns how many maps went with it (0 unless `deleteMaps`). A folder another
+  // tab already deleted is not an error here either, so both stores answer the
+  // same thing to the same click.
+  async removeFolder(id, opts={}){
+    try{
+      const r=await this._j('api/folders/'+encodeURIComponent(id)+(opts.deleteMaps ? '?deleteMaps=1' : ''),{method:'DELETE'});
+      return (r && r.deleted) || 0;
+    }catch(e){
+      if(e && e.status===404) return 0;
+      throw e;
+    }
+  },
   // Version history (SQLite-backed snapshots)
   async history(id){ try{ return await this._j('api/maps/'+id+'/versions'); }catch(e){ return []; } },
   async version(id, ref){ try{ return await this._j('api/maps/'+id+'/versions/'+ref); }catch(e){ return null; } }
@@ -555,6 +585,151 @@ const REFRESH_RACE_MS=1500;
 // Pages of a folder listing read at most (CloudStore._listMapFiles): 100 x 100
 // map files, and a stop should a forge keep naming a next page.
 const TREE_PAGE_LIMIT=100;
+// ---- folders ---------------------------------------------------------------
+// Folders live in their own file, `_folders.json`, one row per folder:
+// {id, name, parentId, updated} and `deletedAt` once the folder is deleted, which
+// makes the row a tombstone. The id is what a map's `folderId` names, so moving a
+// folder never touches a map file.
+//
+// Merging two copies is per id. A tombstone wins whatever the clocks say, the
+// same rule map tombstones use and for the same reason: a delete must be final,
+// not a race the faster clock wins. `updated` then only decides between two live
+// rows (a rename racing a move), where a skewed clock costs at most a rename. A
+// tombstone keeps its `parentId`, which is how maps inside a deleted folder still
+// have somewhere to be shown (see folderTree()).
+function mergeFolders(mine, theirs){
+  const byId=new Map();
+  for(const f of (theirs||[])) if(f && f.id) byId.set(f.id, f);
+  for(const f of (mine||[])){
+    if(!f || !f.id) continue;
+    const other=byId.get(f.id);
+    if(!other){ byId.set(f.id, f); continue; }
+    if(!!f.deletedAt !== !!other.deletedAt) byId.set(f.id, f.deletedAt ? f : other);
+    else if(!f.deletedAt && (f.updated||0) > (other.updated||0)) byId.set(f.id, f);
+  }
+  return [...byId.values()];
+}
+// The order of any list of maps in the UI: pinned first, then most recently
+// updated. One comparator, because the sidebar, the quick menu and the folder tree
+// must not disagree about the order of the same rows.
+function mapOrder(a,b){ return (b.pinned?1:0)-(a.pinned?1:0) || (b.updated||0)-(a.updated||0); }
+// How many levels the sidebar nests, counting a folder at the top as level 1.
+// Ten is already more than a map list can show without becoming a maze, and
+// nobody builds one on purpose.
+const MAX_FOLDER_DEPTH = 10;
+// One index over the folder rows, built once per question. Everything that has to
+// agree about a chain reads it:
+//   `live`          id -> row, for the folders that are not tombstones
+//   `walk(id)`      the stored links above `id`, nearest first, with `loop` set
+//                   when a link repeats and `liveLevels` counting the live rows
+//   `above(id)`     the nearest live folder above `id`, or null: a loop means no
+//                   link in the chain can be trusted, and a chain that would nest
+//                   past MAX_FOLDER_DEPTH is drawn flat
+//   `at(folderId)`  the live folder a MAP is drawn in (folderTree uses this)
+//   `height(id)`    how tall the subtree under `id` is (folderMoveError uses this)
+function folderLookup(folders){
+  const byId=new Map((folders||[]).filter(f=>f && f.id).map(f=>[f.id, f]));
+  const live=new Map([...byId].filter(([,f])=>!f.deletedAt));
+  const walk=id=>{
+    const seen=new Set([id]);
+    const out={ loop:false, ids:[], liveLevels:0 };
+    let cur=(byId.get(id)||{}).parentId;
+    while(cur!=null){
+      if(seen.has(cur)){ out.loop=true; return out; }
+      seen.add(cur);
+      const row=byId.get(cur);
+      if(!row) return out;                  // gone: the chain ends here
+      out.ids.push(cur);
+      if(live.has(cur)) out.liveLevels++;
+      cur=row.parentId;
+    }
+    return out;
+  };
+  const above=id=>{
+    const w=walk(id);
+    if(w.loop || w.liveLevels >= MAX_FOLDER_DEPTH) return null;
+    return w.ids.find(x=>live.has(x)) || null;
+  };
+  // How tall the subtree under `id` is, counting the folder itself. Deleted rows
+  // are not drawn, so they are not counted, and a loop is guarded rather than
+  // trusted: this only has to be a bound for the depth check.
+  const height=id=>{
+    const kids=new Map();
+    for(const f of live.values()){
+      const parentId=f.parentId || null;
+      if(!parentId) continue;
+      if(!kids.has(parentId)) kids.set(parentId, []);
+      kids.get(parentId).push(f.id);
+    }
+    let best=1;
+    const stack=[[id,1]], seen=new Set();
+    while(stack.length){
+      const [at, d]=stack.pop();
+      if(seen.has(at)) continue;
+      seen.add(at);
+      if(d>best) best=d;
+      for(const child of kids.get(at)||[]) stack.push([child, d+1]);
+    }
+    return best;
+  };
+  return { live, walk, above, height, at: folderId => !folderId ? null : (live.has(folderId) ? folderId : above(folderId)) };
+}
+// Why a folder cannot be filed where it was asked to go, or null when it can: it
+// would sit inside itself, or push its own subtree past MAX_FOLDER_DEPTH. A write
+// that can tell should, because the tree can only flatten such a chain when it
+// reads it, and flattening is not what the user asked for. Both stores call this,
+// and server.js runs the same walk for POST /api/folders.
+function folderMoveError(folders, id, parentId){
+  if(parentId==null) return null;
+  if(parentId===id) return 'A folder cannot be filed inside itself.';
+  const look=folderLookup(folders);
+  const w=look.walk(parentId);
+  if(w.loop) return 'That would create a loop between folders.';
+  if(w.ids.includes(id)) return 'That would put the folder inside one of its own subfolders.';
+  // The subtree keeps its shape, so its height counts towards the limit. `walk`
+  // starts above `parentId`, so the parent itself is one more level when it is
+  // drawn (a deleted parent is not: the tree draws the folder in the live one above).
+  const parentLevel=w.liveLevels + (look.live.has(parentId) ? 1 : 0);
+  if(parentLevel + look.height(id) > MAX_FOLDER_DEPTH)
+    return 'That would nest folders more than '+MAX_FOLDER_DEPTH+' levels deep.';
+  return null;
+}
+// The tree the sidebar draws: every live folder nested, each with the maps filed
+// in it, plus the maps filed in none. A map filed into a folder that has since
+// been deleted is drawn in the nearest live folder above it, and a folder whose
+// chain cannot be walked is drawn at the top, so neither can hide a map.
+function folderTree(folders, maps){
+  const look=folderLookup(folders);
+  const nodes=new Map();
+  for(const f of look.live.values()) nodes.set(f.id, { id:f.id, name:f.name||'Folder', updated:f.updated||0, children:[], maps:[] });
+  const roots=[];
+  for(const node of nodes.values()){
+    const parentId=look.above(node.id);
+    if(parentId) nodes.get(parentId).children.push(node); else roots.push(node);
+  }
+  const loose=[];
+  for(const m of (maps||[])){
+    if(!m || !m.id) continue;
+    const target=look.at(m.folderId);
+    if(target) nodes.get(target).maps.push(m); else loose.push(m);
+  }
+  const byName=(a,b)=> String(a.name||'').toLowerCase().localeCompare(String(b.name||'').toLowerCase()) || String(a.id).localeCompare(String(b.id));
+  for(const node of nodes.values()){ node.children.sort(byName); node.maps.sort(mapOrder); }
+  roots.sort(byName); loose.sort(mapOrder);
+  return { folders:roots, maps:loose };
+}
+// The files the store writes by read-merge-write, one row each: `version` names
+// the field holding that file's lock token, `merge(store)` folds in what the
+// forge holds now that we know our copy was stale. A table, because three places
+// care (`_versionOf`, `_setVersion`, and the retry inside `_commitMerged`) and
+// each used to keep its own `if(path==='_index.json')`. A new merged file is a
+// row here and no new branch anywhere. The retry merges in this order, which is
+// what makes a batch that touches several of them deterministic.
+const MERGED_FILES = {
+  '_index.json':   { version:'indexSha',   merge: store => store._mergedIndex() },
+  '_deleted.json': { version:'deletedSha', merge: store => store._mergedDeleted() },
+  '_folders.json': { version:'foldersSha', merge: store => store._mergedFolders() }
+};
 const CloudStore = {
   token:null, user:null, repo:DEFAULT_REPO,
   // Namespace of the target project; null means the signed-in account. Set
@@ -562,6 +737,9 @@ const CloudStore = {
   repoOwner:null,
   shas:{}, indexSha:null, index:[],
   deleted:[], deletedSha:null,
+  // Folder rows as stored, tombstones included: folderTree() needs a tombstone's
+  // parentId to place the maps still filed under it.
+  folders:[], foldersSha:null,
   // Which forge this session is signed in to, and (self-hosted only) where it
   // lives. Both are restored from localStorage by tryInit() before any request
   // is made, because _apiBase() is meaningless without them.
@@ -760,8 +938,9 @@ const CloudStore = {
       this.token=t; this.sessionExpired=false;
       this.user=await this._verify();
       await this._ensureRepo();
-      await this._loadIndex();
-      await this._loadDeleted();
+      // Three independent files: reading them together saves two round trips on
+      // every start, which is the difference between one wait and three.
+      await Promise.all([this._loadIndex(), this._loadDeleted(), this._loadFolders()]);
       return true;
     }catch(e){
       this.token=null; this.user=null;
@@ -799,8 +978,7 @@ const CloudStore = {
     else localStorage.removeItem('mindspark:forge:instance');
     this._setItemSafe('mindspark:forge:repo', this.repoTarget());
     await this._ensureRepo();
-    await this._loadIndex();
-    await this._loadDeleted();
+    await Promise.all([this._loadIndex(), this._loadDeleted(), this._loadFolders()]);
     return this.user;
   },
   // The credentials and everything read with them. Which host and project the
@@ -809,6 +987,7 @@ const CloudStore = {
     this.token=null; this.user=null; this.branch=null;
     this.shas={}; this.indexSha=null; this.index=[];
     this.deleted=[]; this.deletedSha=null;
+    this.folders=[]; this.foldersSha=null;
     localStorage.removeItem(this._tokenKey());
     localStorage.removeItem(this._refreshKey());
   },
@@ -869,24 +1048,25 @@ const CloudStore = {
     try{ json=await res.clone().json(); }catch(e){}
     this.branch=this.forge.defaultBranch(json);
   },
-  // Raw read of _index.json (updates indexSha). Returns [] on 404 or parse error.
-  async _fetchIndexRaw(){
-    const r=await this._fetch(this.forge.contentsUrl(this._ref(), '_index.json'));
-    if(r.status===404){ this.indexSha=null; return []; }
-    if(!r.ok) throw new Error('Could not load index (HTTP '+r.status+')');
-    const data=await r.json(); this.indexSha=this.forge.readVersion(data);
+  // One read for every merged file: its rows, and its lock token recorded through
+  // MERGED_FILES so a writer names the version it read. A 404 and unparseable
+  // content both read as "empty": every repo written before a file existed has no
+  // such file, and a damaged one must not stop the list from loading.
+  async _readMergedFile(path){
+    const r=await this._fetch(this.forge.contentsUrl(this._ref(), path));
+    if(r.status===404){ this._setVersion(path, null); return []; }
+    if(!r.ok) throw new Error('Could not load '+path+' (HTTP '+r.status+')');
+    const data=await r.json(); this._setVersion(path, this.forge.readVersion(data));
     try{ const a=JSON.parse(this._decode(data.content)); return Array.isArray(a)?a:[]; }catch(e){ return []; }
   },
+  async _fetchIndexRaw(){ return this._readMergedFile('_index.json'); },
   async _loadIndex(){ this.index=await this._fetchIndexRaw(); },
   // Tombstones: ids of maps the user explicitly deleted. Persisted so a lingering
   // map file (e.g. a delete whose file-removal failed) is never resurrected.
+  // An unreadable list clears them rather than half-applying one.
   async _loadDeleted(){
-    try{
-      const r=await this._fetch(this.forge.contentsUrl(this._ref(), '_deleted.json'));
-      if(!r.ok){ this.deleted=[]; this.deletedSha=null; return; }
-      const data=await r.json(); this.deletedSha=this.forge.readVersion(data);
-      const a=JSON.parse(this._decode(data.content)); this.deleted=Array.isArray(a)?a:[];
-    }catch(e){ this.deleted=[]; this.deletedSha=null; }
+    try{ this.deleted=await this._readMergedFile('_deleted.json'); }
+    catch(e){ this.deleted=[]; this.deletedSha=null; }
   },
   // Tombstones merge by union: an id deleted anywhere stays deleted everywhere.
   async _mergedDeleted(){
@@ -894,17 +1074,26 @@ const CloudStore = {
     await this._loadDeleted();
     for(const id of mine) if(!this.deleted.includes(id)) this.deleted.push(id);
   },
+  async _fetchFoldersRaw(){ return this._readMergedFile('_folders.json'); },
+  async _loadFolders(){ this.folders=await this._fetchFoldersRaw(); },
+  // Two devices renaming or deleting folders: re-read and merge, so neither one's
+  // write can drop the other's (mergeFolders decides who wins).
+  async _mergedFolders(){
+    let server=[];
+    try{ server=await this._fetchFoldersRaw(); }catch(e){ server=this.folders.slice(); }
+    this.folders=mergeFolders(this.folders, server);
+  },
   // ---- versions ------------------------------------------------------------
   // One lock token per path, kept in the fields the rest of the store already
-  // reads (shas per map, indexSha, deletedSha).
+  // reads (shas per map, and the MERGED_FILES row's field per merged file).
   _versionOf(path){
-    if(path==='_index.json') return this.indexSha;
-    if(path==='_deleted.json') return this.deletedSha;
+    const merged=MERGED_FILES[path];
+    if(merged) return this[merged.version];
     const m=/^maps\/(.+)\.json$/.exec(path); return m ? this.shas[m[1]] : null;
   },
   _setVersion(path, v){
-    if(path==='_index.json'){ this.indexSha=v; return; }
-    if(path==='_deleted.json'){ this.deletedSha=v; return; }
+    const merged=MERGED_FILES[path];
+    if(merged){ this[merged.version]=v; return; }
     const m=/^maps\/(.+)\.json$/.exec(path); if(!m) return;
     if(v==null) delete this.shas[m[1]]; else this.shas[m[1]]=v;
   },
@@ -975,8 +1164,8 @@ const CloudStore = {
         const ce=new Error('This map was changed elsewhere - reload it to see those changes, or keep editing and your next save will overwrite them.');
         ce.conflict=true; throw ce;
       }
-      if(first.some(a=>a.path==='_index.json')) await this._mergedIndex();
-      if(first.some(a=>a.path==='_deleted.json')) await this._mergedDeleted();
+      const touched=new Set(first.map(a=>a.path));
+      for(const path of Object.keys(MERGED_FILES)) if(touched.has(path)) await MERGED_FILES[path].merge(this);
       await this._commitFiles(message, build(fresh), guarded);
     }
   },
@@ -1008,7 +1197,10 @@ const CloudStore = {
         if(!r.ok) continue;
         const data=await r.json(); this.shas[id]=this.forge.readVersion(data);
         const m=JSON.parse(this._decode(data.content));
-        const e={id:m.id||id, title:m.title||'(untitled)', color:m.color, updated:m.updated||0}; if(m.pinned) e.pinned=true; out.push(e);
+        const e={id:m.id||id, title:m.title||'(untitled)', color:m.color, updated:m.updated||0};
+        if(m.pinned) e.pinned=true;
+        if(m.folderId) e.folderId=m.folderId;
+        out.push(e);
       }catch(e){}
     }
     return out;
@@ -1098,6 +1290,33 @@ const CloudStore = {
   },
   // public API matching ServerStore
   async list(){ return this.index.slice(); },
+  // Tombstones included on purpose: folderTree() walks a deleted folder's parentId
+  // to place the maps still filed under it. Nothing renders this array directly.
+  async listFolders(){ return this.folders.slice(); },
+  // Create, rename or move a folder. One file, one commit: a map names its folder
+  // by id, so no map is rewritten for this and nothing can be left half-moved.
+  async saveFolder(folder){
+    if(!folder || !folder.id) throw new Error('A folder needs an id');
+    // Read before writing: if this folder was deleted on another device while
+    // this tab still showed it, writing its row back would resurrect it, and the
+    // maps filed under it with it. The tombstone is final (mergeFolders).
+    await this._mergedFolders();
+    if(this.folders.some(f=>f.id===folder.id && f.deletedAt)) throw new Error('That folder was deleted on another device.');
+    // Checked against the merged list, not this tab's view: the folder it would
+    // be filed under may be a subfolder that only exists on another device.
+    const problem=folderMoveError(this.folders, folder.id, folder.parentId || null);
+    if(problem) throw new Error(problem);
+    const row={ id:folder.id, name:folder.name || 'Folder', parentId:folder.parentId || null, updated:Date.now() };
+    const i=this.folders.findIndex(f=>f.id===row.id);
+    if(i>=0) this.folders[i]=row; else this.folders.push(row);
+    await this._commitMerged('MindSpark: update _folders.json',
+      ()=>[this._action('_folders.json', JSON.stringify(this.folders))], null);
+    // The retry re-reads the file. If that re-read found a tombstone for this
+    // folder, the merge kept the tombstone and this write carried none of our
+    // change: saying "saved" would be a lie the next refresh exposes.
+    if(!this.folders.some(f=>f.id===row.id && !f.deletedAt)) throw new Error('That folder was deleted on another device.');
+    return row;
+  },
   // opts.backup=false: a read that only looks (cross-map search). Every read
   // used to refresh the local backup, so one search wrote every map into
   // localStorage, scanned all keys each time, and pushed the maps the user works
@@ -1205,6 +1424,10 @@ const CloudStore = {
     this.lastBackupOk=this._putBackup(map.id, json, true);
     const entry={id:map.id, title:map.title, color:map.color, updated:map.updated};
     if(map.pinned) entry.pinned=true;
+    // The folder is on the map (never only in the index): a device that saves an
+    // older copy of the map would otherwise undo a move made elsewhere, which is
+    // why `pinned` lives there too.
+    if(map.folderId) entry.folderId=map.folderId;
     const i=this.index.findIndex(m=>m.id===map.id);
     const prev=i>=0 ? this.index[i] : null;
     if(i>=0) this.index[i]=entry; else this.index.unshift(entry);
@@ -1217,6 +1440,7 @@ const CloudStore = {
     this._idxStamp=this._idxStamp||{};
     const written=this._idxStamp[map.id];
     const indexDue = !prev || prev.title!==entry.title || prev.color!==entry.color || !!prev.pinned!==!!entry.pinned
+      || (prev.folderId||null)!==(entry.folderId||null)
       || !(written>0) || entry.updated-written > INDEX_STAMP_MS;
     const path=`maps/${map.id}.json`;
     // The map and the index land together - one commit where the forge allows
@@ -1227,6 +1451,22 @@ const CloudStore = {
       : [ this._action(path, json) ], path);
     if(indexDue) this._idxStamp[map.id]=entry.updated;
     this._backupSynced(map.id);                    // the forge has it now: the backup is only a cache again
+  },
+  // The actions that make a set of maps gone: their files, the tombstone list and
+  // the index, built together so a single delete and a folder delete cannot
+  // disagree about what "gone" means. A never-opened map has no cached version, so
+  // its delete goes out unlocked; a file the retry shows does not exist is dropped
+  // from the batch instead of failing it. `fresh` is that retry snapshot.
+  _deletionActions(ids, fresh){
+    const acts=[];
+    for(const id of ids){
+      const path=`maps/${id}.json`;
+      if(fresh && fresh[path] && !fresh[path].exists) continue;
+      acts.push({action:'delete', path, version:this._versionOf(path)||null});
+    }
+    acts.push(this._action('_deleted.json', JSON.stringify(this.deleted)));
+    acts.push(this._action('_index.json', JSON.stringify(this.index)));
+    return acts;
   },
   async remove(id){
     const path=`maps/${id}.json`;
@@ -1239,23 +1479,60 @@ const CloudStore = {
     try{
       await this._mergedIndex();
       await this._mergedDeleted();
-      // File removal, tombstone and index in one commit. A never-opened map has
-      // no cached version: the delete goes out unlocked, and if the file turns
-      // out not to exist the retry simply drops that action.
-      await this._commitMerged(`MindSpark: delete ${path}`, (fresh)=>{
-        const acts=[];
-        const gone = fresh && fresh[path] && !fresh[path].exists;
-        if(!gone) acts.push({action:'delete', path, version:this._versionOf(path)||null});
-        acts.push(this._action('_deleted.json', JSON.stringify(this.deleted)));
-        acts.push(this._action('_index.json', JSON.stringify(this.index)));
-        return acts;
-      }, null);
+      // File removal, tombstone and index in one commit.
+      await this._commitMerged(`MindSpark: delete ${path}`, (fresh)=>this._deletionActions([id], fresh), null);
     }catch(e){
       this.index=prevIndex; this.deleted=prevDeleted;
       throw e;
     }
     delete this.shas[id];
     this._dropBackup(id);
+  },
+  // Delete a folder. By default this writes ONE file and nothing else: the row
+  // becomes a tombstone that keeps its `parentId`, and folderTree() shows the
+  // maps still filed under it in the folder above. That is the same result as
+  // moving each map, with none of the risk: no map file is read or rewritten, so
+  // a folder holding a hundred maps is one commit and cannot be left half-moved,
+  // and child folders rise the same way.
+  //
+  // `deleteMaps` is the explicit choice, and it takes the maps drawn in this
+  // folder - which includes one filed in a subfolder that was deleted earlier,
+  // because folderTree() shows it here (folderLookup().at() is the same
+  // resolution). A child folder that is still alive is not being deleted, so it
+  // and its maps move up to the parent. The batch goes through the same tombstones
+  // a single delete writes, in the same commit.
+  //
+  // The caller owns one thing this layer cannot: a map that is open has a
+  // debounced save, and that save landing after the delete puts the map back.
+  // The folder delete in the sidebar must hold it first, the way
+  // deleteMapEverywhere() does for a single map.
+  async removeFolder(id, opts={}){
+    const folder=this.folders.find(f=>f.id===id && !f.deletedAt);
+    if(!folder) return 0;
+    // The maps the tree draws inside this folder, which is not the same set as the
+    // rows whose `folderId` names it: a map filed in a subfolder that was deleted
+    // earlier is drawn here too, and "delete its maps" has to mean what the user
+    // is looking at. folderLookup().at() is the resolution folderTree() uses.
+    const look=folderLookup(this.folders);
+    const taking=opts.deleteMaps ? this.index.filter(m=>m.id && look.at(m.folderId)===id).map(m=>m.id) : [];
+    const gone=new Set(taking);
+    const prevFolders=this.folders, prevIndex=this.index, prevDeleted=this.deleted;
+    const now=Date.now();
+    this.folders=this.folders.map(f=>f.id===id ? {...f, updated:now, deletedAt:now} : f);
+    this.index=this.index.filter(m=>!gone.has(m.id));
+    this.deleted=[...new Set([...this.deleted, ...taking])];
+    try{
+      await this._mergedFolders();
+      if(taking.length){ await this._mergedIndex(); await this._mergedDeleted(); }
+      await this._commitMerged(`MindSpark: delete folder ${id}`, (fresh)=>
+        (taking.length ? this._deletionActions(taking, fresh) : [])
+          .concat([this._action('_folders.json', JSON.stringify(this.folders))]), null);
+    }catch(e){
+      this.folders=prevFolders; this.index=prevIndex; this.deleted=prevDeleted;
+      throw e;
+    }
+    for(const mapId of taking){ delete this.shas[mapId]; this._dropBackup(mapId); }
+    return taking.length;
   },
   // Version history = the forge's commit history for the map's JSON file.
   async history(id){
@@ -8247,7 +8524,7 @@ async function refreshList(){
     else idx.unshift(local);
   }
   // Pinned maps first, then most-recently-updated.
-  idx.sort((a,b)=> (b.pinned?1:0)-(a.pinned?1:0) || (b.updated||0)-(a.updated||0));
+  idx.sort(mapOrder);
   const list=$('#mapList'); list.innerHTML='';
   (idx||[]).forEach(m=>{
     const el=document.createElement('div');
@@ -16358,7 +16635,7 @@ function minimalSubPlacement(rect, subW, subH, vw, vh, menuLeft, menuRight){
       const at=idx.findIndex(m=>m.id===map.id);
       if(at>=0) idx[at]={...idx[at],...local}; else idx.unshift(local);
     }
-    idx.sort((a,b)=>(b.pinned?1:0)-(a.pinned?1:0)||(b.updated||0)-(a.updated||0));
+    idx.sort(mapOrder);
     const add=item=>{
       const el=document.createElement('button');
       el.type='button'; el.className='mm-item'+(item.active?' active':'');
