@@ -686,8 +686,11 @@ function folderMoveError(folders, id, parentId){
   const w=look.walk(parentId);
   if(w.loop) return 'That would create a loop between folders.';
   if(w.ids.includes(id)) return 'That would put the folder inside one of its own subfolders.';
-  // The subtree keeps its shape, so its height counts towards the limit.
-  if(w.liveLevels + look.height(id) > MAX_FOLDER_DEPTH)
+  // The subtree keeps its shape, so its height counts towards the limit. `walk`
+  // starts above `parentId`, so the parent itself is one more level when it is
+  // drawn (a deleted parent is not: the tree draws the folder in the live one above).
+  const parentLevel=w.liveLevels + (look.live.has(parentId) ? 1 : 0);
+  if(parentLevel + look.height(id) > MAX_FOLDER_DEPTH)
     return 'That would nest folders more than '+MAX_FOLDER_DEPTH+' levels deep.';
   return null;
 }

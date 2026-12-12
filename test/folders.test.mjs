@@ -9,7 +9,7 @@ import {
   loadStore, gitlabNet, net, res, only, b64, commits, committed, actionsByPath,
 } from './helpers/cloudstore-harness.mjs';
 
-const { mergeFolders, folderMoveError } = loadFns(['mergeFolders', 'folderMoveError', 'folderLookup'], { MAX_FOLDER_DEPTH: 10 });
+const { mergeFolders, folderMoveError, folderTree } = loadFns(['mergeFolders', 'folderMoveError', 'folderLookup', 'folderTree', 'mapOrder'], { MAX_FOLDER_DEPTH: 10 });
 const folder = (id, over = {}) => ({ id, name: 'folder ' + id, parentId: null, updated: 100, ...over });
 const byId = rows => Object.fromEntries(rows.map(f => [f.id, f]));
 
@@ -75,9 +75,32 @@ describe('folderMoveError - what a write refuses before it lands', () => {
     // A three-deep subtree carried under a folder at level 9 would end at level 12.
     const folds = chain(9).concat([kid('s1', 'f9'), kid('s2', 's1'), kid('s3', 's2')]);
     assert.match(folderMoveError(folds, 's1', 'f9'), /more than 10 levels/);
-    // The same subtree one level higher is fine: it ends at level 10.
-    const fits = chain(8).concat([kid('s1', 'f8'), kid('s2', 's1'), kid('s3', 's2')]);
-    assert.equal(folderMoveError(fits, 's1', 'f8'), null);
+    // Under level 8 it would end at level 11: still one too many.
+    const eight = chain(8).concat([folder('s1'), kid('s2', 's1'), kid('s3', 's2')]);
+    assert.match(folderMoveError(eight, 's1', 'f8'), /more than 10 levels/);
+    // Under level 7 it ends at level 10, which is the limit. Same numbers as the
+    // server's test of FOLDER_DEPTH in test/server-http.test.mjs.
+    const seven = chain(7).concat([folder('s1'), kid('s2', 's1'), kid('s3', 's2')]);
+    assert.equal(folderMoveError(seven, 's1', 'f7'), null);
+  });
+
+  test('a move it allows is one the tree draws nested, not flattened', () => {
+    // folderMoveError and folderTree must agree on where the limit is: a move let
+    // through here and then drawn at the top level is what the check exists to stop.
+    const deepest = node => node.children.length ? 1 + Math.max(...node.children.map(deepest)) : 1;
+    for (let at = 1; at <= 9; at++) {
+      const rows = chain(at).concat([folder('s1'), kid('s2', 's1'), kid('s3', 's2')]);
+      const allowed = folderMoveError(rows, 's1', 'f' + at) === null;
+      const moved = rows.map(f => f.id === 's1' ? { ...f, parentId: 'f' + at } : f);
+      const { folders: roots } = folderTree(moved, []);
+      const nested = roots.length === 1 && deepest(roots[0]) === at + 3;
+      assert.equal(allowed, nested, `under level ${at}: allowed=${allowed}, drawn nested=${nested}`);
+    }
+  });
+
+  test('a deleted parent is not a level: the folder is drawn in the live one above', () => {
+    const rows = chain(7).concat([kid('dead', 'f7', { deletedAt: 5 }), folder('s1'), kid('s2', 's1'), kid('s3', 's2')]);
+    assert.equal(folderMoveError(rows, 's1', 'dead'), null, 'drawn under f7, so it ends at level 10');
   });
 
   test('an ordinary move is allowed, including to the top level and through tombstones', () => {
