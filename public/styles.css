@@ -1163,6 +1163,20 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
   .brand #toggleSide:hover{background:var(--hover)}
   .side-scroll{flex:1;min-height:0;overflow-y:auto;padding:6px 10px 12px}
   .side-label{font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:var(--ink-soft);padding:10px 8px 6px;font-weight:700}
+  .side-label-row{display:flex;align-items:center;justify-content:space-between;gap:6px}
+  .side-mini{border:none;background:none;color:var(--ink-soft);font-size:14px;line-height:1;padding:2px 6px;border-radius:6px;cursor:pointer;font-family:inherit}
+  .side-mini:hover{background:var(--hover);color:var(--ink)}
+  /* The sidebar tree uses the outline dock's row contract (ol-node / ol-sub / ol-twist)
+     so ONE key handler serves both trees; these rules are the sidebar's own sizes. */
+  #mapList .ol-tree, #mapList .ol-sub{list-style:none;margin:0;padding:0}
+  #mapList .ol-sub{padding-left:14px}
+  #mapList .ol-node.collapsed > .ol-sub{display:none}
+  #mapList .ol-node{outline:none}
+  #mapList .ol-node:focus-visible > .map-item{outline:2px solid var(--accent);outline-offset:-2px}
+  #mapList .folder-row{gap:4px;color:var(--ink)}
+  #mapList .folder-row .ol-twist{flex:0 0 14px;width:14px;text-align:center;color:var(--ink-soft);font-size:10px;user-select:none;transition:transform .15s ease}
+  #mapList .folder-row .ol-twist.ol-leaf{visibility:hidden}
+  #mapList .ol-node.collapsed > .folder-row .ol-twist{transform:rotate(-90deg)}
   .map-item{display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:10px;margin:2px 0;cursor:pointer;position:relative}
   .map-item:hover{background:var(--hover)}
   .map-item.active{background:var(--chrome);box-shadow:var(--shadow)}

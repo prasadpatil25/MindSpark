@@ -68,10 +68,36 @@ describe('the outline dock is a keyboard tree', () => {
     assert.match(r, /tabindex="\$\{focusable\?0:-1\}"/);
   });
   test('the arrow keys, Home, End, Enter and Space are handled', () => {
-    const k = extractFunction('olKeydown');
+    // The keys live in the shared handler, so both trees get them; each supplies
+    // what a row means.
+    const k = extractFunction('treeKeydown');
     for (const key of ['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft', 'Home', 'End', 'Enter', "' '"])
       assert.ok(k.includes(key), key);
     assert.match(APP, /pane\.addEventListener\('keydown', olKeydown\)/);
+  });
+});
+
+describe('the sidebar map list is a keyboard tree', () => {
+  test('the list is a role=tree of treeitems with their level and fold state', () => {
+    const r = extractFunction('sideRowHtml');
+    assert.match(r, /role="treeitem"/);
+    assert.match(r, /aria-level="'\+n\.level/);
+    assert.match(r, /aria-expanded=/);
+    assert.match(r, /aria-selected=/);
+    assert.match(APP, /<ul class="ol-tree side-tree" role="tree" aria-label="Your maps">/);
+    assert.match(APP, /<ul class="ol-sub" role="group">/);
+  });
+  test('it uses the same handler as the outline dock, on the list element', () => {
+    assert.match(APP, /list\.addEventListener\('keydown', sideKeydown\)/);
+    const k = extractFunction('sideKeydown');
+    assert.match(k, /treeKeydown\(e, e\.currentTarget, \{/);
+    assert.match(k, /activate:/);
+  });
+  test('only one row is in the tab order, and folding keeps the tree focusable', () => {
+    assert.match(APP, /tabindex="-1">/);
+    const d = extractFunction('drawSideTree');
+    assert.match(d, /stop\.tabIndex=0/);
+    assert.match(d, /rows\.forEach\(r=>\{ r\.tabIndex=-1; \}\)/);
   });
   test('folding keeps aria-expanded in step', () => {
     const { olSetFolded } = loadFns(['olSetFolded'], {});

@@ -718,6 +718,24 @@ function folderTree(folders, maps){
   roots.sort(byName); loose.sort(mapOrder);
   return { folders:roots, maps:loose };
 }
+// The sidebar's rows, ready to draw: folders nested with the maps inside them,
+// then the maps filed in none, each carrying the `aria-level` its treeitem needs
+// and whether it is the open map. A pure function, so the shape (nesting, level,
+// fold, what is hidden) can be checked without a browser; `folderTree()` decides
+// where each row hangs. A collapsed folder still carries its children: the
+// `collapsed` class hides them (display:none, so they leave the accessibility
+// tree too, as `aria-expanded="false"` says), and unfolding in place then has
+// rows to show. Leaving them out made a folder folded at draw time impossible
+// to open again until something else redrew the list.
+function sidebarView(tree, isCollapsed, activeId){
+  const mapNode=(m, level)=>({ kind:'map', id:m.id, level, label:m.title||'Untitled', color:m.color||'#e0613a', pinned:!!m.pinned, active:m.id===activeId, children:[] });
+  const build=(f, level)=>{
+    const hasKids=!!(f.children.length||f.maps.length);
+    return { kind:'folder', id:f.id, level, label:f.name||'Folder', expanded:!hasKids || !isCollapsed(f.id), hasKids,
+      children:f.children.map(c=>build(c, level+1)).concat(f.maps.map(m=>mapNode(m, level+1))) };
+  };
+  return tree.folders.map(f=>build(f, 1)).concat(tree.maps.map(m=>mapNode(m, 1)));
+}
 // The files the store writes by read-merge-write, one row each: `version` names
 // the field holding that file's lock token, `merge(store)` folds in what the
 // forge holds now that we know our copy was stale. A table, because three places
@@ -8521,9 +8539,10 @@ function openRowMenu(btn, m){
   if(typeof closeAllMenus==='function') closeAllMenus();
   closeRowMenu();
   const pop=document.createElement('div'); pop.className='row-pop'; pop._for=m.id;
-  pop.innerHTML='<button data-a="pin"><span class="rp-ic">\uD83D\uDCCC</span>'+(m.pinned?'Unpin':'Pin')+'</button>'+
-                '<button data-a="dup"><span class="rp-ic">\u2398</span>Duplicate</button>'+
-                '<button data-a="del" class="danger"><span class="rp-ic">\uD83D\uDDD1</span>Delete</button>';
+  pop.innerHTML='<button type="button" data-a="pin"><span class="rp-ic">\uD83D\uDCCC</span>'+(m.pinned?'Unpin':'Pin')+'</button>'+
+                '<button type="button" data-a="dup"><span class="rp-ic">\u2398</span>Duplicate</button>'+
+                (foldersSupported() && moveTargets('map', m.id).length ? '<button type="button" data-a="move"><span class="rp-ic">\u21AA</span>Move to\u2026</button>' : '')+
+                '<button type="button" data-a="del" class="danger"><span class="rp-ic">\uD83D\uDDD1</span>Delete</button>';
   // Portal to body with fixed positioning - escapes overflow clipping of .side-scroll
   // (like Notion/VS Code context menus) and stays above .side-foot.
   pop.style.visibility='hidden'; pop.style.left='-9999px'; pop.style.top='-9999px';
@@ -8531,6 +8550,8 @@ function openRowMenu(btn, m){
   positionRowPop(pop, btn);
   pop.querySelector('[data-a="pin"]').onclick=ev=>{ ev.stopPropagation(); closeRowMenu(); togglePin(m.id); };
   pop.querySelector('[data-a="dup"]').onclick=ev=>{ ev.stopPropagation(); closeRowMenu(); duplicateMap(m.id); };
+  const mv=pop.querySelector('[data-a="move"]');
+  if(mv) mv.onclick=ev=>{ ev.stopPropagation(); openMovePop(btn, 'map', m.id); };
   pop.querySelector('[data-a="del"]').onclick=async ev=>{ ev.stopPropagation(); closeRowMenu();
     if(!confirm('Delete "'+(m.title||'Untitled')+'"?')) return;
     // The store keeps the map listed until the forge has agreed, so a failure
@@ -8541,6 +8562,348 @@ function openRowMenu(btn, m){
   };
   armRowPop(pop, btn);
 }
+// ---- sidebar: the folder tree ----------------------------------------------
+// Fold state is a preference (the ids of folded folders), and the rows carry the
+// same markup contract as the outline dock, so the arrow keys come from
+// treeKeydown() instead of a second implementation.
+const SIDE_FOLDS_KEY='mindspark:folderFolds';
+let _foldersCache=[];        // the last folder list that read cleanly
+let _sideTreeHtml=null;      // markup last drawn, so a steady state rebuilds nothing
+let _sideEntries=new Map();  // map id -> index entry, for the row menu
+let _sideMapCounts=new Map();// folder id -> maps the tree draws in it
+function sideFolds(){
+  try{ const a=JSON.parse(localStorage.getItem(SIDE_FOLDS_KEY)||'[]'); return new Set(Array.isArray(a)?a:[]); }
+  catch(e){ return new Set(); }
+}
+function sideFoldsSave(set){ try{ localStorage.setItem(SIDE_FOLDS_KEY, JSON.stringify([...set])); }catch(e){} }
+// A host store (window.MINDSPARK_HOST) implements the six documented methods and
+// nothing else, so folder controls are offered only when the store has them.
+function foldersSupported(){
+  return typeof Store!=='undefined' && !!Store && typeof Store.listFolders==='function' && typeof Store.saveFolder==='function';
+}
+// Folders are read once and re-read after this tab changes one, the same shape as
+// the cloud store's in-memory folder list: a sidebar refresh is not worth a
+// GET /api/folders every time, and cloud mode cannot show another device's folder
+// write on a plain read either. A failed read keeps the last list that worked.
+let _foldersLoaded=false;
+async function sideLoadFolders(force){
+  if(!foldersSupported()){ _foldersCache=[]; _foldersLoaded=true; return; }
+  if(_foldersLoaded && !force) return;
+  try{ _foldersCache=await Store.listFolders(); _foldersLoaded=true; }
+  catch(e){ console.warn('Could not read folders; drawing the last known ones:', e && e.message); }
+}
+// One treeitem per row: an ol-node (the focusable element, carrying the aria
+// state) around the map-item row that already had the look. Folders put their
+// children in an ol-sub group, which is what a collapse hides.
+function sideRowHtml(n){
+  const menu='<button class="row-menu" type="button" title="More" aria-haspopup="true" aria-label="More actions">\u22ee</button>';
+  if(n.kind==='folder'){
+    const twist='<span class="ol-twist'+(n.hasKids?'':' ol-leaf')+'" aria-hidden="true">\u25BE</span>';
+    const exp=n.hasKids?' aria-expanded="'+(n.expanded?'true':'false')+'"':'';
+    const kids=n.children.length?'<ul class="ol-sub" role="group">'+n.children.map(sideRowHtml).join('')+'</ul>':'';
+    return '<li class="ol-node side-folder'+(n.expanded?'':' collapsed')+'" role="treeitem" data-folder="'+escapeHtml(n.id)+'"'
+      +' aria-level="'+n.level+'" aria-selected="false"'+exp+' tabindex="-1">'
+      +'<div class="ol-row map-item folder-row">'+twist+'<span class="nm">'+escapeHtml(n.label)+'</span>'+menu+'</div>'
+      +kids+'</li>';
+  }
+  return '<li class="ol-node side-map" role="treeitem" data-map="'+escapeHtml(n.id)+'" aria-level="'+n.level+'"'
+    +' aria-selected="'+(n.active?'true':'false')+'" tabindex="-1">'
+    +'<div class="ol-row map-item'+(n.active?' active':'')+(n.pinned?' pinned':'')+'">'
+    +'<span class="dot" style="background:'+escapeHtml(n.color)+'"></span>'
+    +'<span class="nm">'+escapeHtml(n.label)+'</span>'+menu+'</div></li>';
+}
+function sideTreeHtml(view){
+  if(!view.length) return '';
+  return '<ul class="ol-tree side-tree" role="tree" aria-label="Your maps">'+view.map(sideRowHtml).join('')+'</ul>';
+}
+// The row that had focus, so a rebuild does not throw the keyboard user back to
+// the top of the list.
+function sideFocusedId(){
+  const a=document.activeElement;
+  const li=a && a.closest ? a.closest('.ol-node') : null;
+  return li ? (li.dataset.map || li.dataset.folder || null) : null;
+}
+function sideMarkFocus(li){
+  const list=li.closest('#mapList'); if(!list) return;
+  list.querySelectorAll('.ol-node[tabindex="0"]').forEach(r=>{ r.tabIndex=-1; });
+  li.tabIndex=0;
+}
+// A row inside a folded folder is in the markup but not on screen, so it can
+// hold neither the focus nor the roving tab stop.
+function sideRowShown(li){
+  for(let p=li.parentElement; p; p=p.parentElement){
+    if(p.classList && p.classList.contains('ol-node') && p.classList.contains('collapsed')) return false;
+  }
+  return true;
+}
+// Draw the tree: rebuild only when the markup changed, put the roving tab stop
+// back where it was, and keep the focus on the same row across a rebuild.
+function drawSideTree(host, html, activeId){
+  const focused=sideFocusedId();
+  if(html!==_sideTreeHtml || !host.firstElementChild){
+    _sideTreeHtml=html;
+    host.innerHTML=html;
+    if(focused){
+      for(const li of host.querySelectorAll('.ol-node')){
+        if((li.dataset.map||li.dataset.folder)===focused){ li.focus(); break; }
+      }
+    }
+  }
+  const rows=[...host.querySelectorAll('.ol-node')];
+  rows.forEach(r=>{ r.tabIndex=-1; });
+  const shown=rows.filter(sideRowShown);
+  let stop=shown.find(r=>activeId && r.dataset.map===activeId) || shown[0] || null;
+  const still=document.activeElement && document.activeElement.closest ? document.activeElement.closest('.ol-node') : null;
+  if(still && host.contains(still) && sideRowShown(still)) stop=still;
+  if(stop) stop.tabIndex=0;
+}
+// Fold a folder in place: the class hides the subtree, which is exactly what a
+// rebuild would draw, so nothing is re-rendered and focus survives.
+function sideFoldRow(li, folded){
+  if(!li || !li.dataset.folder) return;
+  const next = folded===undefined ? !li.classList.contains('collapsed') : !!folded;
+  // Folding away the row that has the focus or the tab stop hands both to the
+  // folder, so the keyboard user is not left on a row that just disappeared.
+  const sub=next ? li.querySelector(':scope > .ol-sub') : null;
+  const hadFocus=!!(sub && sub.contains(document.activeElement));
+  if(sub && (hadFocus || sub.querySelector('.ol-node[tabindex="0"]'))) sideMarkFocus(li);
+  olSetFolded(li, next);
+  if(hadFocus) li.focus();
+  const folds=sideFolds();
+  if(next) folds.add(li.dataset.folder); else folds.delete(li.dataset.folder);
+  sideFoldsSave(folds);
+}
+function sideActivateRow(li){
+  if(!li) return;
+  if(li.dataset.folder){ sideFoldRow(li); return; }
+  if(li.dataset.map && (!map || map.id!==li.dataset.map)) loadMap(li.dataset.map);
+}
+function sideClick(e){
+  const tw=e.target.closest('.ol-twist');
+  if(tw){ const li=tw.closest('.ol-node'); if(li && li.dataset.folder) sideFoldRow(li); return; }
+  const menuBtn=e.target.closest('.row-menu');
+  if(menuBtn){
+    e.stopPropagation();
+    const li=menuBtn.closest('.ol-node');
+    if(li && li.dataset.folder) openFolderMenu(menuBtn, li.dataset.folder);
+    else if(li && li.dataset.map) openRowMenu(menuBtn, _sideEntries.get(li.dataset.map) || { id:li.dataset.map });
+    return;
+  }
+  const row=e.target.closest('.ol-row');
+  if(!row) return;
+  const li=row.closest('.ol-node');
+  if(!li) return;
+  sideMarkFocus(li);
+  sideActivateRow(li);
+}
+// Arrows move the tab stop without opening anything: browsing the list must not
+// load every map it passes over. Enter opens a map or folds a folder.
+function sideKeydown(e){
+  treeKeydown(e, e.currentTarget, {
+    isFolded: li => li.classList.contains('collapsed'),
+    fold: (li, folded) => sideFoldRow(li, folded),
+    focus: li => sideMarkFocus(li),
+    activate: li => { sideMarkFocus(li); sideActivateRow(li); },
+  });
+}
+// ---- sidebar: folder actions ------------------------------------------------
+function sideMsg(e){ return (e && e.message) || String(e); }
+// A folder change this tab made. The cached folder list is exactly what it just
+// changed, so it is re-read before the sidebar is drawn again.
+async function refreshSideTree(){
+  await sideLoadFolders(true);
+  refreshList();
+}
+async function createFolder(parentId){
+  if(!foldersSupported()) return;
+  const name=(prompt(parentId?'New subfolder name':'New folder name','New folder')||'').trim();
+  if(!name) return;
+  try{ await Store.saveFolder({ id:uid(), name, parentId:parentId || null }); }
+  catch(e){ toast('Could not create the folder: '+sideMsg(e)); return; }
+  // A new subfolder inside a folded folder would be invisible.
+  if(parentId){ const folds=sideFolds(); folds.delete(parentId); sideFoldsSave(folds); }
+  await refreshSideTree();
+  toast('Folder created');
+}
+async function renameFolder(id){
+  const entry=_foldersCache.find(f=>f.id===id && !f.deletedAt);
+  if(!entry) return;
+  const name=(prompt('Folder name', entry.name)||'').trim();
+  if(!name || name===entry.name) return;
+  try{ await Store.saveFolder({ ...entry, name }); }
+  catch(e){ toast('Could not rename the folder: '+sideMsg(e)); return; }
+  await refreshSideTree();
+}
+async function moveMapTo(id, folderId){
+  const target=(map && map.id===id) ? map : await Store.get(id);
+  if(!target){ toast('Could not open map'); return; }
+  if(folderId) target.folderId=folderId; else delete target.folderId;
+  try{ await Store.save(target); }
+  catch(e){ toast('Could not move the map: '+sideMsg(e)); return; }
+  if(map && map.id===id){ if(folderId) map.folderId=folderId; else delete map.folderId; }
+  refreshList();
+  toast(folderId ? 'Map moved' : 'Map moved to the top level');
+}
+async function moveFolderTo(id, parentId){
+  const entry=_foldersCache.find(f=>f.id===id && !f.deletedAt);
+  if(!entry) return;
+  const problem=folderMoveError(_foldersCache, id, parentId || null);
+  if(problem){ toast(problem); return; }
+  try{ await Store.saveFolder({ ...entry, parentId: parentId || null }); }
+  catch(e){ toast('Could not move the folder: '+sideMsg(e)); return; }
+  if(parentId){ const folds=sideFolds(); folds.delete(parentId); sideFoldsSave(folds); }
+  await refreshSideTree();
+  toast('Folder moved');
+}
+// The folder a move is allowed to land in, as one flat indented list: the tree
+// order, minus where it already is and minus anything folderMoveError refuses
+// (itself, its own subtree, past the depth limit).
+function moveTargets(kind, id){
+  const tree=folderTree(_foldersCache, []);
+  const current = kind==='folder' ? ((_foldersCache.find(f=>f.id===id)||{}).parentId || null)
+                                  : ((_sideEntries.get(id)||{}).folderId || null);
+  // Top level is only a target when the row is not already there: a no-op move
+  // would still be a write (and, in cloud mode, a commit).
+  const out=current==null ? [] : [{ id:null, label:'Top level', depth:0 }];
+  const walk=(nodes, depth)=>{
+    for(const n of nodes){
+      const legal = kind!=='folder' || !folderMoveError(_foldersCache, id, n.id);
+      if(legal && n.id!==current) out.push({ id:n.id, label:n.name, depth });
+      walk(n.children, depth+1);
+    }
+  };
+  walk(tree.folders, 1);
+  return out;
+}
+function openMovePop(trigger, kind, id){
+  closeRowMenu();
+  const items=moveTargets(kind, id);
+  if(!items.length) return;
+  const pop=document.createElement('div'); pop.className='row-pop move-pop'; pop._for='move:'+kind+':'+id;
+  pop.innerHTML=items.map((t,i)=>'<button type="button" data-i="'+i+'" style="padding-left:'+(10+t.depth*12)+'px">'
+    +(t.id?'\uD83D\uDCC1 ':'\u2934 ')+escapeHtml(t.label)+'</button>').join('');
+  pop.style.visibility='hidden'; pop.style.left='-9999px'; pop.style.top='-9999px';
+  document.body.appendChild(pop);
+  positionRowPop(pop, trigger);
+  pop.querySelectorAll('button[data-i]').forEach(b=>{
+    b.onclick=ev=>{
+      ev.stopPropagation();
+      const t=items[Number(b.dataset.i)];
+      closeRowMenu();
+      if(kind==='map') moveMapTo(id, t.id); else moveFolderTo(id, t.id);
+    };
+  });
+  armRowPop(pop, trigger);
+}
+function openFolderMenu(btn, id){
+  if(_rowPop && _rowPop._for==='folder:'+id){ closeRowMenu(); return; }
+  if(typeof closeAllMenus==='function') closeAllMenus();
+  closeRowMenu();
+  const entry=_foldersCache.find(f=>f.id===id && !f.deletedAt);
+  if(!entry) return;
+  const maps=_sideMapCounts.get(id) || 0;
+  const pop=document.createElement('div'); pop.className='row-pop'; pop._for='folder:'+id;
+  pop.innerHTML='<button type="button" data-a="rename"><span class="rp-ic">\u270E</span>Rename</button>'
+    +'<button type="button" data-a="new"><span class="rp-ic">\uFF0B</span>New subfolder</button>'
+    +(moveTargets('folder', id).length ? '<button type="button" data-a="move"><span class="rp-ic">\u21AA</span>Move to\u2026</button>' : '')
+    +'<button type="button" data-a="del" class="danger"><span class="rp-ic">\uD83D\uDDD1</span>Delete folder</button>'
+    +(maps ? '<button type="button" data-a="delmaps" class="danger"><span class="rp-ic">\uD83D\uDDD1</span>Delete folder and its '+maps+' map'+(maps===1?'':'s')+'</button>' : '');
+  pop.style.visibility='hidden'; pop.style.left='-9999px'; pop.style.top='-9999px';
+  document.body.appendChild(pop);
+  positionRowPop(pop, btn);
+  pop.querySelector('[data-a="rename"]').onclick=ev=>{ ev.stopPropagation(); closeRowMenu(); renameFolder(id); };
+  pop.querySelector('[data-a="new"]').onclick=ev=>{ ev.stopPropagation(); closeRowMenu(); createFolder(id); };
+  // Move is only in the markup when it has somewhere to go, so wiring it must not
+  // dereference a button that is not there: one null here used to leave every
+  // later item in this menu dead.
+  const mv=pop.querySelector('[data-a="move"]');
+  if(mv) mv.onclick=ev=>{ ev.stopPropagation(); openMovePop(btn, 'folder', id); };
+  pop.querySelector('[data-a="del"]').onclick=ev=>{ ev.stopPropagation(); closeRowMenu(); deleteFolderConfirm(id, false); };
+  const delMaps=pop.querySelector('[data-a="delmaps"]');
+  if(delMaps) delMaps.onclick=ev=>{ ev.stopPropagation(); closeRowMenu(); deleteFolderConfirm(id, true); };
+  armRowPop(pop, btn);
+}
+async function deleteFolderConfirm(id, deleteMaps){
+  const entry=_foldersCache.find(f=>f.id===id && !f.deletedAt);
+  if(!entry) return;
+  const n=_sideMapCounts.get(id) || 0;
+  const maps=n+' map'+(n===1?'':'s');
+  const ask = deleteMaps
+    ? 'Delete "'+entry.name+'" and its '+maps+'? This cannot be undone.'
+    : 'Delete "'+entry.name+'"?'+(n ? ' Its '+maps+' will move up one folder, not be deleted.' : '');
+  if(!confirm(ask)) return;
+  try{ await deleteFolderEverywhere(id, { deleteMaps }); }
+  catch(e){ toast('Could not delete the folder: '+sideMsg(e)); return; }
+  await refreshSideTree();
+  toast(deleteMaps ? 'Folder and '+maps+' deleted' : 'Folder deleted');
+}
+// The folder the store has filed a map in, copied onto this tab's copy of it.
+function takeStoredFolder(target, stored){
+  if(stored && stored.folderId) target.folderId=stored.folderId; else delete target.folderId;
+}
+// Every save this tab has waiting: the debounced one, retries, parked ones.
+function pendingSaveTargets(){
+  const out=new Set();
+  if(_pendingSaveMap) out.add(_pendingSaveMap);
+  _saveFailed.forEach(t=>out.add(t));
+  _parkedSaves.forEach(t=>out.add(t));
+  return out;
+}
+// Delete a folder from storage and from this tab. A map that is open has a
+// debounced save, and that save landing after the delete would put the map back
+// (server mode re-creates the row), so every waiting save is parked first and a
+// save already on the wire is waited for - the rule deleteMapEverywhere applies
+// to one map. Afterwards a held map either goes back out (it survived; the folder
+// only moved it) or is dropped (it was one of the maps taken).
+async function deleteFolderEverywhere(id, opts={}){
+  const held=new Set();
+  pendingSaveTargets().forEach(t=>{ if(t && t.id){ held.add(t); holdPendingSaves(t.id); } });
+  for(const t of held){
+    for(let f=_saveFlights.get(t.id); f; f=_saveFlights.get(t.id)){
+      try{ await f; }catch(e){}     // its own failure is the save runner's to report
+      if(_saveFlights.get(t.id)===f) _saveFlights.delete(t.id);
+    }
+  }
+  const ids=async()=>{
+    try{ return new Set((await Store.list()).map(m=>m.id)); }
+    catch(e){ console.warn('Could not list the maps around a folder delete:', e && e.message); return null; }
+  };
+  const before=await ids();
+  try{ await Store.removeFolder(id, { deleteMaps:!!opts.deleteMaps }); }
+  catch(e){
+    // The delete did not happen: send back what was held.
+    held.forEach(t=>{ _parkedSaves.delete(t); _runSave(t); });
+    throw e;
+  }
+  // A held map survives iff the store still has it. Asked per map rather than
+  // read off one list, because that list is exactly what the delete may have
+  // broken; a map that cannot be confirmed is not written back. One that
+  // survives takes its folder from the store before it goes out: the delete
+  // filed it one level up, and writing back the copy held here would file it
+  // in the folder just deleted (server mode keeps no row for that, so the map
+  // would drop to the top level instead of the parent).
+  const settled=new Set();
+  for(const t of held){
+    let stored=null;
+    try{ stored=await Store.get(t.id); }
+    catch(e){ console.warn('Could not check a held map after the folder delete:', e && e.message); }
+    if(stored){ takeStoredFolder(t, stored); settled.add(t); _parkedSaves.delete(t); _runSave(t); }
+    else dropPendingSaves(t.id);
+  }
+  const after=await ids();
+  if(before && after) for(const mapId of before) if(!after.has(mapId)) closeTabsFor(mapId);
+  // The open map may be one of them, and the canvas may not keep showing a map
+  // that no longer exists (deleteMapEverywhere does the same for a single one).
+  if(map && after && !after.has(map.id)){ map=null; render(); }
+  // The open map with no save waiting still carries the old folder in memory,
+  // and its next edit would save it back: take the store's here too.
+  else if(map && !map._cloudView && !settled.has(map)){
+    try{ const stored=await Store.get(map.id); if(stored) takeStoredFolder(map, stored); }
+    catch(e){ console.warn('Could not re-read the open map after the folder delete:', e && e.message); }
+  }
+  _sideTreeHtml=null;                 // the tree changed: draw it even if it looks the same
+}
+
 async function refreshList(){
   let idx=[];
   try{ idx=await Store.list(); }catch(e){ idx=[]; }
@@ -8548,25 +8911,39 @@ async function refreshList(){
   // (don't wait for the debounced save to hit the database). Shared maps (_cloudView)
   // are NOT owned - they belong in "Shared with me", never in "Your maps".
   if(map && !map._cloudView){
-    const local={id:map.id, title:map.title, color:map.color, updated:map.updated||Date.now(), pinned:map.pinned||undefined};
+    const local={id:map.id, title:map.title, color:map.color, updated:map.updated||Date.now(), pinned:map.pinned||undefined, folderId:map.folderId||undefined};
     const at=idx.findIndex(m=>m.id===map.id);
     if(at>=0) idx[at]={...idx[at], ...local};
     else idx.unshift(local);
   }
   // Pinned maps first, then most-recently-updated.
   idx.sort(mapOrder);
-  const list=$('#mapList'); list.innerHTML='';
-  (idx||[]).forEach(m=>{
-    const el=document.createElement('div');
-    el.className='map-item'+(map&&m.id===map.id?' active':'')+(m.pinned?' pinned':'');
-    el.innerHTML=`<span class="dot" style="background:${escapeHtml(m.color||'#e0613a')}"></span><span class="nm">${escapeHtml(m.title||'Untitled')}</span><button class="row-menu" title="More" aria-haspopup="true" aria-label="More actions">\u22ee</button>`;
-    el.style.cursor='pointer';
-    el.onclick=()=>{ if(!map || map.id!==m.id) loadMap(m.id); };
-    el.querySelector('.row-menu').onclick=ev=>{ ev.stopPropagation(); openRowMenu(ev.currentTarget, m); };
-    list.appendChild(el);
-  });
-  // Shared maps: one list combining maps you've shared OUT (you're the owner) and maps
-  // shared WITH you (you're a guest), deduped by room. Opening connects to the LIVE copy.
+  _sideEntries=new Map((idx||[]).map(m=>[m.id, m]));
+  await sideLoadFolders(false);
+  const list=$('#mapList'); if(!list) return;
+  if(!list.querySelector('#sideTree')){
+    list.innerHTML='<div id="sideTree"></div><div id="sideShared"></div>';
+    list.addEventListener('click', sideClick);
+    list.addEventListener('keydown', sideKeydown);
+  }
+  const folds=sideFolds();
+  const look=folderLookup(_foldersCache);
+  _sideMapCounts=new Map();
+  for(const m of (idx||[])){
+    const at=look.at(m.folderId);
+    if(at) _sideMapCounts.set(at, (_sideMapCounts.get(at)||0)+1);
+  }
+  const activeId=(map && !map._cloudView) ? map.id : null;
+  drawSideTree(list.querySelector('#sideTree'),
+    sideTreeHtml(sidebarView(folderTree(_foldersCache, idx), id=>folds.has(id), activeId)), activeId);
+  const newFolderBtn=$('#newFolder');
+  if(newFolderBtn) newFolderBtn.hidden=!foldersSupported();
+  drawSideShared(list.querySelector('#sideShared'));
+}
+// Shared maps: one list combining maps you've shared OUT (you're the owner) and maps
+// shared WITH you (you're a guest), deduped by room. Opening connects to the LIVE copy.
+function drawSideShared(host){
+  host.innerHTML='';
   const _byMe=_sharedByMeStore(), _withMe=_sharedStore();
   const _seen=new Set(); const _unified=[];
   _byMe.forEach(x=>{ const room=x.room||x.id; if(!room||_seen.has(room)) return; _seen.add(room);
@@ -8575,26 +8952,26 @@ async function refreshList(){
     if(_seen.has(room)){ try{ _saveSharedStore(_sharedStore().filter(e=>e.id!==room)); }catch(e){} return; }  // self-heal an old double-filing
     _seen.add(room);
     _unified.push({ room, token:x.token, title:x.title, color:x.color, addedAt:x.addedAt, mine:false }); });
-  if(_unified.length){
-    const hdr=document.createElement('div'); hdr.className='map-group-label'; hdr.textContent='Shared maps';
-    list.appendChild(hdr);
-    _unified.sort((a,b)=>(b.addedAt||0)-(a.addedAt||0)).forEach(sm=>{
-      const activeShared=(map && map._cloudView===sm.room) || (map && map.id==='shared-'+sm.room);
-      const el=document.createElement('div');
-      el.className='map-item shared-row'+(activeShared?' active':'');
-      const badge = sm.mine
-        ? '<span class="shared-badge" title="Shared by you">\uD83D\uDD17</span>'
-        : '<span class="shared-badge" title="'+(sm.token?'Shared with you \u00b7 editable':'Shared with you \u00b7 view only')+'">'+(sm.token?'\u270F\uFE0F':'\uD83D\uDC41')+'</span>';
-      el.innerHTML='<span class="dot" style="background:'+escapeHtml(safeColor(sm.color)||'#e0613a')+'"></span>'+
-        '<span class="nm">'+escapeHtml(sm.title||'Shared map')+'</span>'+badge+
-        '<button class="row-menu" title="More" aria-haspopup="true" aria-label="More actions">\u22ee</button>';
-      el.style.cursor='pointer';
-      el.onclick=()=>{ if(!(map && map._cloudView===sm.room)) openSharedInPlace(sm.room, sm.token); };
-      el.querySelector('.row-menu').onclick=ev=>{ ev.stopPropagation(); openSharedRowMenu(ev.currentTarget, sm); };
-      list.appendChild(el);
-    });
-  }
+  if(!_unified.length) return;
+  const hdr=document.createElement('div'); hdr.className='map-group-label'; hdr.textContent='Shared maps';
+  host.appendChild(hdr);
+  _unified.sort((a,b)=>(b.addedAt||0)-(a.addedAt||0)).forEach(sm=>{
+    const activeShared=(map && map._cloudView===sm.room) || (map && map.id==='shared-'+sm.room);
+    const el=document.createElement('div');
+    el.className='map-item shared-row'+(activeShared?' active':'');
+    const badge = sm.mine
+      ? '<span class="shared-badge" title="Shared by you">\uD83D\uDD17</span>'
+      : '<span class="shared-badge" title="Shared with you'+(sm.token?' \u00b7 editable':' \u00b7 view only')+'">'+(sm.token?'\u270F\uFE0F':'\uD83D\uDC41')+'</span>';
+    el.innerHTML='<span class="dot" style="background:'+escapeHtml(safeColor(sm.color)||'#e0613a')+'"></span>'+
+      '<span class="nm">'+escapeHtml(sm.title||'Shared map')+'</span>'+badge+
+      '<button class="row-menu" title="More" aria-haspopup="true" aria-label="More actions">\u22ee</button>';
+    el.style.cursor='pointer';
+    el.onclick=()=>{ if(!(map && map._cloudView===sm.room)) openSharedInPlace(sm.room, sm.token); };
+    el.querySelector('.row-menu').onclick=ev=>{ ev.stopPropagation(); openSharedRowMenu(ev.currentTarget, sm); };
+    host.appendChild(el);
+  });
 }
+
 function escapeHtml(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 
 // Pin/unpin a map so it stays at the top of the sidebar (works on any map, not
@@ -14039,6 +14416,7 @@ function renderTplList(){
   });
 }
 $('#sideTabMaps').onclick=()=>setSideTab('maps');
+$('#newFolder').onclick=()=>createFolder(null);
 $('#sideTabTpls').onclick=()=>setSideTab('tpls');
 // Draggable sidebar width (desktop). Clamped 180–420px, persisted, and the
 // zoom-proof measurement in toggleSidePanel picks up the new width naturally.
@@ -16064,17 +16442,21 @@ function olNextRow(li){
 function olPrevRow(li){
   return li.previousElementSibling ? olLastVisible(li.previousElementSibling) : olParentRow(li);
 }
-// The keys of the WAI-ARIA tree pattern. Moving selects the node on the canvas
-// too, as a click on the row does, so the outline can drive the map.
-function olKeydown(e){
+// The keys of the WAI-ARIA tree pattern, over the markup both trees use: a row is
+// `.ol-node`, its children sit in an `.ol-sub` group, the top group is `.ol-tree`.
+// The outline dock and the sidebar's folder tree are the same shape, so they share
+// this walk instead of each owning a copy; what a row MEANS is the four callbacks.
+// `focus` makes a row current (the outline also selects that node on the canvas),
+// `activate` is Enter/Space, `isFolded` and `fold` are the branch state.
+function treeKeydown(e, pane, acts){
   const li=e.target.closest && e.target.closest('.ol-node');
   if(!li || e.target!==li || e.altKey || e.ctrlKey || e.metaKey) return;
-  const pane=e.currentTarget, top=pane.querySelector('.ol-tree');
+  const top=pane.querySelector('.ol-tree');
   const kidsUl=li.querySelector(':scope > .ol-sub');
   const go=to=>{
     if(!to) return;
-    select(to.dataset.id,false); centreOn(to.dataset.id);
-    olMarkSelected(pane, to); to.focus();
+    acts.focus(to);
+    to.focus();
   };
   let handled=true;
   switch(e.key){
@@ -16083,17 +16465,32 @@ function olKeydown(e){
     case 'Home':      go(top && top.firstElementChild); break;
     case 'End':       go(top && top.lastElementChild && olLastVisible(top.lastElementChild)); break;
     case 'ArrowRight':
-      if(kidsUl && li.classList.contains('collapsed')){ _olCollapsed.delete(li.dataset.id); olSetFolded(li, false); }
+      if(kidsUl && acts.isFolded(li)) acts.fold(li, false);
       else if(kidsUl) go(kidsUl.querySelector('.ol-node'));
       break;
     case 'ArrowLeft':
-      if(kidsUl && !li.classList.contains('collapsed')){ _olCollapsed.add(li.dataset.id); olSetFolded(li, true); }
+      if(kidsUl && !acts.isFolded(li)) acts.fold(li, true);
       else go(olParentRow(li));
       break;
-    case 'Enter': case ' ': select(li.dataset.id,false); centreOn(li.dataset.id); olMarkSelected(pane, li); break;
+    case 'Enter': case ' ': acts.activate(li); break;
     default: handled=false;
   }
   if(handled){ e.preventDefault(); e.stopPropagation(); }
+}
+// The outline's half: a row is a map node, so focusing one selects it on the
+// canvas, and folding is this tab's own view state.
+function olKeydown(e){
+  const pane=e.currentTarget;
+  treeKeydown(e, pane, {
+    isFolded: li => li.classList.contains('collapsed'),
+    fold: (li, folded) => {
+      const id=li.dataset.id;
+      if(folded) _olCollapsed.add(id); else _olCollapsed.delete(id);
+      olSetFolded(li, folded);
+    },
+    focus: li => { select(li.dataset.id,false); centreOn(li.dataset.id); olMarkSelected(pane, li); },
+    activate: li => { select(li.dataset.id,false); centreOn(li.dataset.id); olMarkSelected(pane, li); },
+  });
 }
 function renderOutline(){
   const pane=document.getElementById('outlinePane');
@@ -17740,6 +18137,7 @@ const PREFS = [
   { key:'mindspark:overviewCollapsed', kind:'pref',      section:'Appearance', label:'Minimap',           show:v=>v==='1' ? 'collapsed' : 'open' },
   { key:'mindspark:zenPinned',         kind:'pref',      section:'Appearance', label:'Zen toolbar',       show:v=>v==='1' ? 'pinned' : 'auto-hide' },
   { key:'mindspark:tabs',              kind:'pref',      section:'Appearance', label:'Tabbed workspace',  show:v=>v==='1' ? 'on' : 'off' },
+  { key:'mindspark:folderFolds',       kind:'pref',      section:'Appearance', label:'Folded folders',    show:v=>{ try{ const a=JSON.parse(v); return Array.isArray(a)&&a.length ? a.length+' folded' : '(none)'; }catch(e){ return '(unreadable)'; } } },
   { key:'mindspark:linkFavicons',      kind:'pref',      section:'Appearance', label:'Link favicons',     show:v=>v==='1' ? 'on' : 'off (default)' },
   { key:'mindspark:prefs:folds',       kind:'pref',      section:'Appearance', label:'Preferences card folds', show:v=>{ try{ return Object.entries(JSON.parse(v)).map(([k,o])=>k+(o?' open':' closed')).join(', '); }catch(e){ return '(unreadable)'; } } },
   { key:'mindspark:sidebarContent',    kind:'pref',      section:'Appearance', label:'Sidebar content',  show:v=>{ if(v==='none') return 'off'; if(v==='quote') return 'Quote only'; if(v==='word') return 'Word only'; return 'Random (default)'; } },

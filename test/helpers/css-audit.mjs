@@ -382,6 +382,9 @@ export const ROOT_SURFACE = {
   // value is checked against the rule that paints that parent.
   '#tabRow .tab-close': 'var(--paper-2)',
   '.side-tab': 'var(--chrome)', '.side-label': 'var(--chrome)',
+  // The new-folder button lives in the .side-label row, and a folder row is a
+  // .map-item inside the sidebar's tree, so both sit where their parent does.
+  '.side-mini': 'var(--chrome)', '#mapList .folder-row': 'var(--node-bg)',
   '.tpl-side-item': 'var(--chrome)', '.tpl-side-meta': 'var(--chrome)',
   '.overview-toggle': 'var(--chrome)', '.search-toggle.on': 'var(--chrome)',
   '.title-edit': 'var(--chrome)',

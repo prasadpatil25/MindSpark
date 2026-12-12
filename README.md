@@ -39,7 +39,7 @@ Everything below the "Collaboration" heading needs the optional cloud worker; ev
 - **Rich text & nodes** - bold/italic/underline/strikethrough, highlight & text colour, font size, alignment, bulleted/numbered lists (including multi-line lists inside a single node), links, notes, images, citations, task progress
 - **Color themes** - 10 built in (Light, Dark, Dracula, Catppuccin Light/Dark, Rosé Pine Moon/Dawn, Nord, GitHub Light/Dark), set per node or per map
 - **Undo / redo** (full history) · **search & highlight** · **presentation mode**
-- **Multiple maps** with a clickable sidebar; create, rename, duplicate, delete
+- **Multiple maps** with a clickable sidebar, including **folders** (nested, rename, move, delete; deleting one moves its maps up a level unless you choose to delete them too); create, rename, duplicate, delete maps
 - **Import** JSON, OPML, Markdown, GitMind (`.gmind`) and MindMeister (`.mind`) files
 - **Export** to PNG, PDF, JSON, Markdown/text, Word (`.doc`), Mermaid, a references list, or a prompt
 - **Print without the background** - *Export → Print map* prints the map (or saves it as PDF) on a plain white page with no theme texture

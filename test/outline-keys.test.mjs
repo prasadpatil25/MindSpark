@@ -6,23 +6,11 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadFns } from './helpers/load-app-fns.mjs';
+import { El as FakeEl } from './helpers/fake-tree-dom.mjs';
 
-// Just enough DOM for the outline: <ul class="ol-tree|ol-sub"> of <li class="ol-node">.
-class El {
-  constructor(tag, cls) { this.tag = tag; this.cls = new Set(cls ? [cls] : []); this.children = []; this.parentElement = null; }
-  get classList() { return { contains: c => this.cls.has(c) }; }
-  append(c) { c.parentElement = this; this.children.push(c); return c; }
-  get firstElementChild() { return this.children[0] || null; }
-  get lastElementChild() { return this.children.at(-1) || null; }
-  sib(d) { const p = this.parentElement; if (!p) return null; return p.children[p.children.indexOf(this) + d] || null; }
-  get nextElementSibling() { return this.sib(1); }
-  get previousElementSibling() { return this.sib(-1); }
-  closest(sel) { const c = sel.slice(1); for (let n = this; n; n = n.parentElement) if (n.cls.has(c)) return n; return null; }
-  querySelector(sel) {
-    if (sel === ':scope > .ol-sub') return this.children.find(c => c.cls.has('ol-sub')) || null;
-    throw new Error('unsupported ' + sel);
-  }
-}
+// The tree-shaped fake DOM both this and the sidebar's key tests use: the two
+// trees share one handler, so they share the DOM that handler walks.
+const El = FakeEl;
 
 function randomTree(seed) {
   let s = seed;

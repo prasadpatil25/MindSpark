@@ -116,6 +116,20 @@ describe('folderMoveError - what a write refuses before it lands', () => {
   });
 });
 
+// A host store (window.MINDSPARK_HOST) implements the six documented methods and
+// nothing else, so the sidebar has to ask before offering folder controls.
+describe('foldersSupported - only when the store has them', () => {
+  const { foldersSupported } = loadFns(['foldersSupported'], {});
+  const withStore = store => loadFns(['foldersSupported'], { Store: store }).foldersSupported();
+  test('a store with the folder calls is supported', () => {
+    assert.equal(withStore({ listFolders(){}, saveFolder(){}, removeFolder(){} }), true);
+  });
+  test('the documented host contract alone is not', () => {
+    assert.equal(withStore({ list(){}, get(){}, save(){}, remove(){}, history(){}, version(){} }), false);
+    assert.equal(foldersSupported(), false, 'and no store at all certainly is not');
+  });
+});
+
 describe('_folders.json - one file, one commit', () => {
   test('creating a folder writes the file and nothing else', async () => {
     const { log, fetchImpl, state } = gitlabNet();

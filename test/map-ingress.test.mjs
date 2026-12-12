@@ -156,7 +156,11 @@ describe('every map ingress runs sanitizeMapData', () => {
 
 describe('the sinks escape regardless', () => {
   const sink = (fn, re, what) => test(`${fn}: ${what}`, () => assert.match(extractFunction(fn), re));
-  sink('refreshList', /style="background:\$\{escapeHtml\(m\.color/, 'sidebar dot colour');
+  // The sidebar's rows moved into their own renderer when folders made it a tree,
+  // so the sink is named where it lives now.
+  sink('sideRowHtml', /background:'\+escapeHtml\(n\.color\)/, 'sidebar dot colour');
+  sink('sideRowHtml', /data-map="'\+escapeHtml\(n\.id\)/, 'sidebar row id in a data attribute');
+  sink('drawSideShared', /escapeHtml\(safeColor\(sm\.color\)/, 'shared row colour');
   sink('positionNodeBar', /\$\{escapeHtml\(n\.marker/, 'marker glyph');
   sink('positionNodeBar', /solid \$\{escapeHtml\(tc\)\}/, 'text colour');
   sink('positionNodeBar', /background:\$\{escapeHtml\(hl\)\}/, 'highlight colour');
