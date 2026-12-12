@@ -574,6 +574,60 @@ describe('self-hosted server - folders', () => {
   test('deleting a folder that is already gone is a 404, not a silent success', async () => {
     assert.equal((await json('DELETE', '/api/folders/never-was')).status, 404);
   });
+
+  test('re-filing a map bumps its revision, so a tab holding it gets the usual 409', async () => {
+    await json('POST', '/api/folders', { id: 'r1', name: 'R1' });
+    await json('POST', '/api/folders', { id: 'r2', name: 'R2' });
+    const saved = await json('PUT', '/api/maps/rf1', { title: 'Filed', nodes: {}, folderId: 'r1' });
+    assert.equal(saved.status, 200);
+    const rev = Number(/(\d+)/.exec(saved.headers.get('etag'))[1]);
+
+    assert.equal((await json('DELETE', '/api/folders/r1')).status, 200);
+
+    const after = await fetch(base + '/api/maps/rf1');
+    const nextRev = Number(/(\d+)/.exec(after.headers.get('etag'))[1]);
+    assert.equal(nextRev, rev + 1, 'the move is a write to the map');
+    // The stale tab still holds `rev`; its save must be refused, not applied with
+    // the old folderId, which would put the map somewhere its folder no longer is.
+    const stale = await fetch(base + '/api/maps/rf1', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', 'If-Match': '"' + rev + '"' },
+      body: JSON.stringify({ title: 'Stale', nodes: {}, folderId: 'r1' }),
+    });
+    assert.equal(stale.status, 409);
+    assert.equal((await (await fetch(base + '/api/maps/rf1')).json()).folderId, undefined, 'the map stays at the top level');
+  });
+
+  test('a move that would nest a folder inside its own subfolder is refused', async () => {
+    await json('POST', '/api/folders', { id: 'mp', name: 'Parent' });
+    await json('POST', '/api/folders', { id: 'mc', name: 'Child', parentId: 'mp' });
+    await json('POST', '/api/folders', { id: 'mg', name: 'Grandchild', parentId: 'mc' });
+
+    for (const parentId of ['mc', 'mg']) {
+      const r = await json('POST', '/api/folders', { id: 'mp', name: 'Parent', parentId });
+      assert.equal(r.status, 400, 'moving Parent under ' + parentId + ' would close a loop');
+      assert.match((await r.json()).error, /subfolders|loop/);
+    }
+    // Nothing was written by the refusals.
+    assert.equal((await folders()).find(f => f.id === 'mp').parentId, null);
+    assert.equal((await folders()).find(f => f.id === 'mc').parentId, 'mp');
+  });
+
+  test('a move past the depth limit is refused, counting the subtree it carries', async () => {
+    for (let i = 1; i <= 9; i++) await json('POST', '/api/folders', { id: 'd' + i, name: 'D' + i, parentId: i === 1 ? null : 'd' + (i - 1) });
+    await json('POST', '/api/folders', { id: 't1', name: 'T1' });
+    await json('POST', '/api/folders', { id: 't2', name: 'T2', parentId: 't1' });
+    await json('POST', '/api/folders', { id: 't3', name: 'T3', parentId: 't2' });
+
+    // T1 is three levels tall; under D9 (level 9) its deepest leaf would be 12.
+    const moved = await json('POST', '/api/folders', { id: 't1', name: 'T1', parentId: 'd9' });
+    assert.equal(moved.status, 400);
+    assert.match((await moved.json()).error, /more than 10 levels deep/);
+
+    // Under D7 the same subtree ends exactly at level 10, which is the limit.
+    const fits = await json('POST', '/api/folders', { id: 't1', name: 'T1', parentId: 'd7' });
+    assert.equal(fits.status, 201, 'ten levels is the limit, not seven');
+    assert.equal((await folders()).find(f => f.id === 't1').parentId, 'd7');
+  });
 });
 
 describe('self-hosted server - storage', () => {

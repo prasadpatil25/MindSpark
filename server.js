@@ -115,8 +115,11 @@ const Q = {
   fReparent: db.prepare('UPDATE folders SET parent_id=? WHERE parent_id=?'),
   fMaps:   db.prepare('SELECT id FROM maps WHERE folder_id = ?'),
   mapData: db.prepare('SELECT data FROM maps WHERE id = ?'),
-  mapRefile: db.prepare('UPDATE maps SET folder_id=?, data=? WHERE id=?'),
-  mapFolder: db.prepare('UPDATE maps SET folder_id=? WHERE id=?'),
+  // Re-filing a map IS a write to it, so it bumps `rev` like any other: a tab that
+  // still holds the map then meets the usual 409 instead of saving its old
+  // `folderId` back over the move.
+  mapRefile: db.prepare('UPDATE maps SET folder_id=?, data=?, rev=rev+1 WHERE id=?'),
+  mapFolder: db.prepare('UPDATE maps SET folder_id=?, rev=rev+1 WHERE id=?'),
   // version history
   vLatest: db.prepare('SELECT ts, data FROM map_versions WHERE id = ? AND ts <= ? ORDER BY ts DESC LIMIT 1'),
   vUpdate: db.prepare('UPDATE map_versions SET data = ? WHERE id = ? AND ts = ?'),
@@ -177,6 +180,43 @@ const upsertFolder = (f) => inTransaction(() => {
   if (Q.fUpdate.run(f.name, f.parentId, f.updated, f.id).changes === 0)
     Q.fInsert.run(f.id, f.name, f.parentId, f.updated);
 });
+// How deep a folder may nest, counting one at the top as level 1. Same number as
+// MAX_FOLDER_DEPTH in public/app.js, and the same walk below: the client refuses
+// such a move before asking, and this is the answer when it does not.
+const FOLDER_DEPTH = 10;
+// Why a folder cannot be filed where it was asked to go, or null when it can: it
+// would sit inside itself, or push its own subtree past FOLDER_DEPTH. A chain the
+// tree can only flatten is not what the user asked for, so it is refused here.
+const folderMoveError = (id, parentId) => {
+  if (!parentId) return null;
+  if (parentId === id) return 'a folder cannot be filed inside itself';
+  const rows = Q.fAll.all();
+  const byId = new Map(rows.map(r => [r.id, r]));
+  const seen = new Set([id]);
+  let cur = parentId, levels = 1;                     // the folder being moved
+  while (cur) {
+    if (seen.has(cur)) return 'that would create a loop between folders';
+    seen.add(cur);
+    const row = byId.get(cur);
+    if (!row) break;
+    levels++;
+    cur = row.parentId;
+  }
+  // The subtree keeps its shape, so its height counts too.
+  const kids = new Map();
+  for (const r of rows) { if (!r.parentId) continue; if (!kids.has(r.parentId)) kids.set(r.parentId, []); kids.get(r.parentId).push(r.id); }
+  let height = 1;
+  const stack = [[id, 1]], walked = new Set();
+  while (stack.length) {
+    const [at, d] = stack.pop();
+    if (walked.has(at)) continue;
+    walked.add(at);
+    if (d > height) height = d;
+    for (const child of kids.get(at) || []) stack.push([child, d + 1]);
+  }
+  if (levels - 1 + height > FOLDER_DEPTH) return 'that would nest folders more than ' + FOLDER_DEPTH + ' levels deep';
+  return null;
+};
 // The parent a deleted folder's contents move to: its own parent, or the top
 // level when that row is gone (hand-edited data, or a parent deleted first).
 const folderParent = (folder) => {
@@ -584,11 +624,14 @@ const server = http.createServer(async (req, res) => {
       const f = await readBody(req);
       if (!isFolderBody(f)) return send(res, 400, { error: 'body must be a JSON object' });
       if (typeof f.id !== 'string' || !folderIdOk(f.id)) return send(res, 400, { error: 'missing or unusable folder id' });
-      if (f.parentId && f.parentId === f.id) return send(res, 400, { error: 'a folder cannot be filed inside itself' });
-      // A parent that does not exist (deleted on another tab, or a stale view) is
-      // not an error: the folder lands at the top level, which is where it would
-      // be drawn anyway. A folder is never refused for the state of its parent.
-      const parentId = (typeof f.parentId === 'string' && f.parentId && Q.fGet.get(f.parentId)) ? f.parentId : null;
+      const asked = (typeof f.parentId === 'string' && f.parentId) ? f.parentId : null;
+      // Filing a folder inside itself is refused however it is spelled; a parent
+      // that does not exist (deleted on another tab, a stale view) is not an error,
+      // and the folder lands at the top level, which is where it would be drawn.
+      if (asked === f.id) return send(res, 400, { error: 'a folder cannot be filed inside itself' });
+      const parentId = (asked && Q.fGet.get(asked)) ? asked : null;
+      const moveError = folderMoveError(f.id, parentId);
+      if (moveError) return send(res, 400, { error: moveError });
       const name = (typeof f.name === 'string' && f.name.trim()) ? f.name.trim().slice(0, 200) : 'Folder';
       const updated = Number.isFinite(f.updated) ? Math.round(f.updated) : Date.now();
       upsertFolder({ id: f.id, name, parentId, updated });
