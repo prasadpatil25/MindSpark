@@ -11982,7 +11982,7 @@ function exportMarkdown(toClipboard, rich){
 // and a linked one both live on nodes), and fonts are the same Google set the
 // app itself loads. No connect-src: the viewer never makes a fetch.
 const STANDALONE_CSP = "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:; img-src data: blob: http: https:; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
-const STANDALONE_FONT_LINKS = '<link rel="preconnect" href="https://fonts.googleapis.com">\n<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>\n<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600;9..144,900&family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,700&family=Caveat:wght@500;700&family=Nunito:ital,wght@0,400;0,700;1,400;1,700&family=JetBrains+Mono:wght@400;700&family=Fredoka:wght@400;600&family=Oswald:wght@400;600&family=Roboto+Condensed:wght@400;600&family=Space+Mono:wght@400;700&family=Space+Grotesk:wght@400;500;700&family=Quicksand:wght@400;600;700&family=Anek+Latin:wght@400..800&display=swap" rel="stylesheet">';
+const STANDALONE_FONT_LINKS = '<link rel="preconnect" href="https://fonts.googleapis.com">\n<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>\n<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600;9..144,900&family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,700&family=Caveat:wght@500;700&family=Nunito:ital,wght@0,400;0,700;1,400;1,700&family=JetBrains+Mono:wght@400;700&family=Fredoka:wght@400;600&family=Oswald:wght@400;600&family=Roboto+Condensed:wght@400;600&family=Space+Mono:wght@400;700&family=Space+Grotesk:wght@400;500;700&family=Quicksand:wght@400;600;700&family=Anek+Latin:wght@400..800&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&display=swap" rel="stylesheet">';
 const STANDALONE_VIEWER_CSS = `
 html,body{margin:0;height:100%;overflow:hidden}
 body.standalone-viewer{background:var(--paper);color:var(--ink);font-family:var(--sans)}
@@ -12859,6 +12859,22 @@ async function exportPNG(opts){
       ctx.beginPath(); ctx.moveTo(64.5,0); ctx.lineTo(64.5,H); ctx.stroke();
       ctx.globalAlpha=0.18;
       ctx.beginPath(); ctx.moveTo(68.5,0); ctx.lineTo(68.5,H); ctx.stroke();
+      ctx.globalAlpha=1;
+    } else if(look==='research-scholar'){
+      // Thesis draft, the five layers .stage paints, at the same stops: line
+      // ticks every 26px (x 62-68) and a longer one every 130px (x 56-68), the
+      // running-header rule at 43px of each 520px page, the footnote rule at
+      // 467px from x 73 to 233, and the margin rule at x 72. Alphas match the
+      // CSS mix percentages so the PNG is no heavier than the screen.
+      const inkCol = css('--ink') || themeInk;
+      const hline = (y, x0, x1) => { ctx.beginPath(); ctx.moveTo(x0,y+0.5); ctx.lineTo(x1,y+0.5); ctx.stroke(); };
+      ctx.lineWidth=1; ctx.strokeStyle=inkCol;
+      ctx.globalAlpha=0.14; for(let y=25; y<H; y+=26) hline(y, 62, 68);
+      ctx.globalAlpha=0.22; for(let y=129; y<H; y+=130) hline(y, 56, 68);
+      ctx.strokeStyle=lineColor; ctx.globalAlpha=0.9; for(let y=43; y<H; y+=520) hline(y, 0, W);
+      ctx.strokeStyle=inkCol; ctx.globalAlpha=0.30; for(let y=467; y<H; y+=520) hline(y, 73, 233);
+      ctx.strokeStyle=accentColor; ctx.globalAlpha=0.30;
+      ctx.beginPath(); ctx.moveTo(72.5,0); ctx.lineTo(72.5,H); ctx.stroke();
       ctx.globalAlpha=1;
     } else {
       // office / default - dot grid
@@ -14538,7 +14554,8 @@ const THEMES = [
   {id:'quantum-violet',   name:'Quantum<br>Violet', swatch:['#0e0a18','#18122a','#8b5cf6']},
   {id:'copper-rust',      name:'Copper<br>Rust',   swatch:['#16120e','#241a12','#ea580c']},
   {id:'lunar-silver',     name:'Lunar<br>Silver',  swatch:['#0e1014','#181c22','#94a3b8']},
-  {id:'xmind-light',     name:'XMind<br>Light',  swatch:['#f5f5f5','#ffffff','#e86839']}
+  {id:'xmind-light',     name:'XMind<br>Light',  swatch:['#f5f5f5','#ffffff','#e86839']},
+  {id:'convocation',     name:'Convocation',     swatch:['#fbf7ee','#f3ebd8','#9a6d0b']}
 ];
 // Shown in their own dedicated panel section, not mixed into the regular
 // colour-theme grid above. Deliberately a different kind of thing from
@@ -14567,6 +14584,7 @@ const LOOKS = [
   {id:'mathematician', name:'a Math<br>Expert', font:'"Cambria",Cambria,"Cambria Math",Georgia,serif'},
   {id:'matrix',       name:'in the<br>Matrix',     font:'"Courier New",monospace'},
   {id:'iitian',       name:'an<br>IITian',    font:'"Anek Latin",system-ui,sans-serif'},
+  {id:'research-scholar', name:'a Research<br>Scholar', font:'"Source Serif 4",Georgia,serif'},
 ];
 const MAP_STYLES = [
   {id:'modern',  name:'Modern',  desc:'Soft cards, curved branches'},
@@ -14721,6 +14739,7 @@ const LOOK_CONFIG_DEFAULTS = {
   mathematician:{ font:'"Cambria",Cambria,"Cambria Math",Georgia,serif', nodeSize:1, radius:14 },
   matrix:       { font:'"Courier New",monospace',                       nodeSize:1, radius:4  },
   iitian:       { font:'"Anek Latin",system-ui,sans-serif',             nodeSize:1, radius:6  },
+  'research-scholar':{ font:'"Source Serif 4",Georgia,serif',           nodeSize:1, radius:4  },
 };
 const LOOK_CONFIG_BOUNDS = { nodeSize:[0.8,1.6], radius:[0,60] };
 // Repairs rather than rejects, like validateStyleConfig: numbers are clamped
@@ -14861,6 +14880,7 @@ const THEME_CONFIG_DEFAULTS = {
   'copper-rust':      { paper:'#16120e',  ink:'#e0d0c0', accent:'#ea580c', nodeBg:'#241a12', line:'#3a2a1e', glow:'rgba(234,88,12,.08)' },
   'lunar-silver':     { paper:'#0e1014',  ink:'#c8d0d8', accent:'#94a3b8', nodeBg:'#181c22', line:'#2a3038', glow:'rgba(148,163,184,.06)' },
   'xmind-light':     { paper:'#f5f5f5',  ink:'#2d3436', accent:'#e86839', nodeBg:'#ffffff', line:'#dfe6e9', glow:'rgba(255,255,255,.6)' },
+  'convocation':     { paper:'#fbf7ee',  ink:'#1f2a5a', accent:'#9a6d0b', nodeBg:'#ffffff', line:'#e6dcc5', glow:'rgba(154,109,11,.06)' },
 };
 const THEME_CONFIG_BOUNDS = { color:[0,40] };
 // The six knobs and the CSS variable each one drives. One table: applying,
