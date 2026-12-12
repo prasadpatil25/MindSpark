@@ -930,9 +930,9 @@ const CloudStore = {
       this.token=t; this.sessionExpired=false;
       this.user=await this._verify();
       await this._ensureRepo();
-      await this._loadIndex();
-      await this._loadDeleted();
-      await this._loadFolders();
+      // Three independent files: reading them together saves two round trips on
+      // every start, which is the difference between one wait and three.
+      await Promise.all([this._loadIndex(), this._loadDeleted(), this._loadFolders()]);
       return true;
     }catch(e){
       this.token=null; this.user=null;
@@ -970,9 +970,7 @@ const CloudStore = {
     else localStorage.removeItem('mindspark:forge:instance');
     this._setItemSafe('mindspark:forge:repo', this.repoTarget());
     await this._ensureRepo();
-    await this._loadIndex();
-    await this._loadDeleted();
-    await this._loadFolders();
+    await Promise.all([this._loadIndex(), this._loadDeleted(), this._loadFolders()]);
     return this.user;
   },
   // The credentials and everything read with them. Which host and project the
