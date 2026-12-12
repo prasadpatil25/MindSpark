@@ -3076,11 +3076,26 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
      No palette, no .node shape and no branch style - colour belongs to Colour
      Theme and card/branch shape belongs to Map Style, as in every other look. */
   :root[data-look="research-scholar"]{ --sans:"Source Serif 4",Georgia,serif; --serif:"Source Serif 4",Georgia,serif; }
+  /* The page is drawn on .page-layer, not on .stage, so it can follow the map
+     up and down: a stage background could only move by repainting the whole
+     stage on every pan step. The stage itself is plain paper. */
+  :root[data-look="research-scholar"] .stage{ background-image:none; background-color:var(--paper); }
+  /* One page (520px, PAN_LAYERS in app.js) taller than the stage and starting
+     one page above it, so the translate applyView() gives it, always within
+     [0, 520), never uncovers an edge. Promoted and contained like the other
+     look layers. It follows the user's own drag rather than animating, so
+     unlike them it stays visible under prefers-reduced-motion. */
+  .page-layer{
+    position:absolute; left:0; right:0; top:-520px; height:calc(100% + 520px);
+    pointer-events:none; z-index:0; display:none;
+    will-change:transform; contain:paint;
+  }
   /* Five layers, topmost first: the margin rule, the footnote rule, the
      running header, the fifth-line ticks, the line ticks. All of them fade
      to transparent (test/stage-theme-fade.test.mjs), and drawLookBg() paints
      the same positions for the PNG export. */
-  :root[data-look="research-scholar"] .stage{
+  :root[data-look="research-scholar"] .page-layer{
+    display:block;
     background-image:
       linear-gradient(90deg, transparent 0 72px, color-mix(in srgb, var(--accent) 30%, transparent) 72px 73px, transparent 73px),
       linear-gradient(180deg, transparent 0 467px, color-mix(in srgb, var(--ink) 30%, transparent) 467px 468px, transparent 468px),
@@ -3090,7 +3105,6 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
     background-size:100% 100%, 160px 520px, 100% 520px, 12px 130px, 6px 26px;
     background-position:0 0, 73px 0, 0 0, 56px 0, 62px 0;
     background-repeat:no-repeat, repeat-y, repeat, repeat-y, repeat-y;
-    background-color:var(--paper);
   }
   /* Hairline chrome. As in the other looks, no rule below declares background
      or color: test/color-contrast.test.mjs measures the winning pair through

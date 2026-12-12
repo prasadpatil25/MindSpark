@@ -17,6 +17,13 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { RULES, decls, LOOKS } from './helpers/css-audit.mjs';
+import { extractConst } from './helpers/load-app-fns.mjs';
+
+// Layers a look mounts over the stage (LOOK_FX in public/app.js) are part of
+// the stage's picture too: the Research Scholar page is drawn on one so it can
+// follow the pan, and it has to take a theme change the same way.
+const LAYER_SELECTORS = Object.entries(extractConst('LOOK_FX'))
+  .flatMap(([look, layers]) => layers.map(cls => `:root[data-look="${look}"] .${cls}`));
 
 // The gradient layers of one `background-image`, split on top-level commas.
 function layers(value) {
@@ -46,7 +53,7 @@ const SPANS = /^(100%\s+100%|100%|cover|contain|auto(\s+auto)?)$/i;
 const spanning = size => size === undefined || SPANS.test(size.trim());
 
 function stageRules() {
-  const want = new Set(['.stage', ...LOOKS.map(l => `:root[data-look="${l}"] .stage`)]);
+  const want = new Set(['.stage', ...LOOKS.map(l => `:root[data-look="${l}"] .stage`), ...LAYER_SELECTORS]);
   const out = [];
   for (const r of RULES) {
     if (!want.has(r.sel)) continue;
@@ -62,6 +69,8 @@ describe('the stage takes a theme change in one piece', () => {
   test('every look that paints the stage is actually being checked', () => {
     const seen = stageRules().map(r => r.sel);
     assert.ok(seen.includes('.stage'), 'the base stage background rule is gone');
+    assert.ok(seen.includes(':root[data-look="research-scholar"] .page-layer'),
+      'the Research Scholar page layer is not being checked');
     assert.ok(seen.length >= LOOKS.length, `only ${seen.length} stage backgrounds found for ${LOOKS.length} looks`);
   });
 

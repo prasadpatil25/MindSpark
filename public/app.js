@@ -1942,8 +1942,38 @@ const _zoomSliderEl=$('#zoomSlider'), _mmEl=$('#minimap'), _breadcrumbEl=$('#bre
 /* ============================================================
    RENDER
    ============================================================ */
+// A look layer that follows the map up and down (the Research Scholar gutter,
+// PAN_LAYERS below). _syncLookFx() sets it when the look mounts its layers, and
+// applyView() moves it because every pan, zoom and animated move goes through
+// there. Vertical only: the gutter stays pinned to the left edge as a code
+// editor's does, and the spacing never scales, so the hairlines stay crisp.
+// One transform on a promoted layer, so the compositor moves it and nothing
+// repaints; a background-position here would repaint the whole stage per pan
+// step. Declared ahead of the first applyView() so a boot-time call never
+// reaches it in its temporal dead zone.
+let _panLayer=null, _panPeriod=0;
+// How far to shift a layer whose pattern repeats every `period` px so it tracks
+// a pan of `y`: always in [0, period), so a layer one period taller than the
+// stage covers it at every offset.
+// `dpr` snaps the result to whole device pixels. A pan is usually fractional
+// (view.y of 570.67 is ordinary), and a 1px rule moved by a fraction of a pixel
+// is drawn across two rows: softer, and flickering while the map is dragged.
+// The screen passes devicePixelRatio; the PNG export passes 1, because its
+// canvas is scaled and draws in whole CSS pixels. A snap that rounds up to a
+// whole period is the same picture as 0, so it is reported as 0.
+function panLayerOffset(y, period, dpr){
+  if(!(period>0)) return 0;
+  const o=((y % period) + period) % period;
+  if(!(dpr>0)) return o;
+  const snapped=Math.round(o*dpr)/dpr;
+  return snapped>=period ? 0 : snapped;
+}
+function _syncPanLayer(){
+  if(_panLayer) _panLayer.style.transform='translate3d(0,'+panLayerOffset(view.y, _panPeriod, window.devicePixelRatio||1)+'px,0)';
+}
 function applyView(){
   viewport.style.transform=`translate(${view.x}px,${view.y}px) scale(${view.k})`;
+  _syncPanLayer();
   if(zoomVal) zoomVal.textContent=Math.round(view.k*100)+'%';
   if(_zoomSliderEl) _zoomSliderEl.value=Math.round(Math.min(300,Math.max(10,view.k*100)));
   // Keep the (in-viewport) node toolbar at a constant on-screen size AND a
@@ -12861,18 +12891,25 @@ async function exportPNG(opts){
       ctx.beginPath(); ctx.moveTo(68.5,0); ctx.lineTo(68.5,H); ctx.stroke();
       ctx.globalAlpha=1;
     } else if(look==='research-scholar'){
-      // Thesis draft, the five layers .stage paints, at the same stops: line
-      // ticks every 26px (x 62-68) and a longer one every 130px (x 56-68), the
-      // running-header rule at 43px of each 520px page, the footnote rule at
+      // Thesis draft, the five layers .page-layer paints, at the same stops:
+      // line ticks every 26px (x 62-68) and a longer one every 130px (x 56-68),
+      // the running-header rule at 43px of each page, the footnote rule at
       // 467px from x 73 to 233, and the margin rule at x 72. Alphas match the
       // CSS mix percentages so the PNG is no heavier than the screen.
+      // On screen the pattern follows the map vertically (_syncPanLayer), so
+      // here it is anchored the same way: to map y=0, which sits at pad-miny
+      // in this image. Snapped to whole pixels (dpr 1): a layout can leave
+      // miny fractional, and every rule below would then blur across two rows.
       const inkCol = css('--ink') || themeInk;
+      const page = PAN_LAYERS['page-layer'];
+      const y0 = panLayerOffset(pad - miny, page, 1);
+      const first = (stop, period) => panLayerOffset(y0 + stop, period);
       const hline = (y, x0, x1) => { ctx.beginPath(); ctx.moveTo(x0,y+0.5); ctx.lineTo(x1,y+0.5); ctx.stroke(); };
       ctx.lineWidth=1; ctx.strokeStyle=inkCol;
-      ctx.globalAlpha=0.14; for(let y=25; y<H; y+=26) hline(y, 62, 68);
-      ctx.globalAlpha=0.22; for(let y=129; y<H; y+=130) hline(y, 56, 68);
-      ctx.strokeStyle=lineColor; ctx.globalAlpha=0.9; for(let y=43; y<H; y+=520) hline(y, 0, W);
-      ctx.strokeStyle=inkCol; ctx.globalAlpha=0.30; for(let y=467; y<H; y+=520) hline(y, 73, 233);
+      ctx.globalAlpha=0.14; for(let y=first(25,26); y<H; y+=26) hline(y, 62, 68);
+      ctx.globalAlpha=0.22; for(let y=first(129,130); y<H; y+=130) hline(y, 56, 68);
+      ctx.strokeStyle=lineColor; ctx.globalAlpha=0.9; for(let y=first(43,page); y<H; y+=page) hline(y, 0, W);
+      ctx.strokeStyle=inkCol; ctx.globalAlpha=0.30; for(let y=first(467,page); y<H; y+=page) hline(y, 73, 233);
       ctx.strokeStyle=accentColor; ctx.globalAlpha=0.30;
       ctx.beginPath(); ctx.moveTo(72.5,0); ctx.lineTo(72.5,H); ctx.stroke();
       ctx.globalAlpha=1;
@@ -15509,7 +15546,12 @@ async function applyGrootFace(){
 // prefers-reduced-motion hides the layers in CSS, and the canvas loop stops to
 // match.
 // LOOK_FX maps a look to the layer classes it mounts, top-most first.
-const LOOK_FX = { sailboat:['wave-layer','wave-layer-mid','wave-layer-far','swell-layer'], matrix:['matrix-rain'], mountain:['mountain-layer'], studio:['studio-layer'] };
+const LOOK_FX = { sailboat:['wave-layer','wave-layer-mid','wave-layer-far','swell-layer'], matrix:['matrix-rain'], mountain:['mountain-layer'], studio:['studio-layer'], 'research-scholar':['page-layer'] };
+// Layers that follow the map vertically instead of animating, and the period
+// their pattern repeats at: one thesis "page" for the Research Scholar gutter.
+// The CSS layer is this much taller than the stage, and the PNG painter anchors
+// its pattern with the same number, so the three cannot disagree.
+const PAN_LAYERS = { 'page-layer':520 };
 let _fxEl=null, _fxEls=[], _fxLayers=null;
 // ---- Shared canvas plumbing (every animated look) ----
 // DPR sizing, the pause window that absorbs the 220ms side transition,
@@ -15834,6 +15876,7 @@ function _syncLookFx(){
   if(layers === _fxLayers) return;               // nothing to do on most look changes
   _stopFxCanvas();                               // safe even when nothing was running
   _fxEls.forEach(el=>el.remove()); _fxEls=[]; _fxEl=null;
+  _panLayer=null; _panPeriod=0;
   _fxLayers = layers;
   if(layers){
     // One look can mount several layers: the sailboat has three boats (near,
@@ -15852,6 +15895,10 @@ function _syncLookFx(){
       _fxEls.push(_fxEl);
     });
     _fxEl=_fxEls[0];                             // top-most layer, the canvas host
+    // A layer that follows the pan starts where the map already is.
+    _panLayer=_fxEls.find(el=>PAN_LAYERS[el.className]) || null;
+    _panPeriod=_panLayer ? PAN_LAYERS[_panLayer.className] : 0;
+    _syncPanLayer();
     const cls=_fxLayers[0];
     const spec=CANVAS_FX[cls];
     if(spec){
