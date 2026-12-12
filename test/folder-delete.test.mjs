@@ -180,6 +180,34 @@ describe('removeFolder - deleteMaps takes the maps with it', () => {
     assert.deepEqual(JSON.parse(state.existing['_deleted.json']).sort(), ['inC', 'inX']);
   });
 
+  test('a map already removed elsewhere is dropped from the batch, not fatal to it', async () => {
+    // The index lists two maps for the folder, but only one file is still on the
+    // forge: the other device's delete landed after this tab read the index. The
+    // first commit is refused, the retry re-reads both paths, and the missing one
+    // drops out instead of failing the folder delete.
+    const { log, fetchImpl, state } = gitlabNet({
+      '_folders.json': JSON.stringify([{ id: 'f', name: 'F', parentId: null, updated: 1 }]),
+      '_index.json': JSON.stringify([
+        { id: 'gone', title: 'Gone', updated: 2, folderId: 'f' },
+        { id: 'here', title: 'Here', updated: 1, folderId: 'f' },
+      ]),
+      'maps/here.json': JSON.stringify({ id: 'here', title: 'Here', folderId: 'f' }),
+    });
+    const { CloudStore } = loadStore(fetchImpl);
+    await CloudStore.login('glpat-secret', 'gitlab', 'https://gitlab.com');
+    log.length = 0;
+
+    assert.equal(await CloudStore.removeFolder('f', { deleteMaps: true }), 2);
+
+    const c = commits(log);
+    assert.equal(c.length, 2, 'refused once on the path that is gone, then committed without it');
+    const paths = Object.keys(actionsByPath(c[1].body)).sort();
+    assert.deepEqual(paths, ['_deleted.json', '_folders.json', '_index.json', 'maps/here.json'],
+      'the missing file is not in the retried batch');
+    assert.deepEqual(JSON.parse(state.existing['_deleted.json']).sort(), ['gone', 'here'],
+      'both ids stay tombstoned, so the one that is gone cannot come back');
+  });
+
   test('the local backups of deleted maps go with them, so an offline copy cannot come back', async () => {
     const store = new Map([
       ['mindspark:backup:m1', '{"id":"m1"}'],

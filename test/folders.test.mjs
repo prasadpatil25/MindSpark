@@ -355,13 +355,15 @@ describe('ServerStore - the same three calls, against the server API', () => {
     return { ServerStore, calls };
   }
 
-  test('reading folders is one GET, and a failure is an empty list rather than a broken boot', async () => {
+  test('reading folders is one GET, and a failed read surfaces instead of reading as none', async () => {
     const { ServerStore, calls } = harness(() => [200, [{ id: 'f1', name: 'Work', parentId: null, updated: 5 }]]);
     assert.deepEqual((await ServerStore.listFolders()).map(f => f.id), ['f1']);
     assert.deepEqual(calls, [{ url: '/api/folders', method: 'GET', body: null }]);
 
+    // Same rule as ServerStore.list(): an empty list is a fact about the user's
+    // folders, so a hiccup must not be reported as one.
     const { ServerStore: broken } = harness(() => [500, { error: 'boom' }]);
-    assert.deepEqual(await broken.listFolders(), []);
+    await assert.rejects(broken.listFolders(), /500/);
   });
 
   test('a folder is created or moved with one POST carrying the whole row', async () => {

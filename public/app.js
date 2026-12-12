@@ -136,7 +136,10 @@ const ServerStore = {
   // folder re-files its maps (and child folders) up a level in the same
   // transaction that removes the row, so nothing is left half-moved and there is
   // no tombstone to resolve later as there is in cloud mode.
-  async listFolders(){ try{ return await this._j('api/folders'); }catch(e){ return []; } },
+  // Throws when the server cannot answer, like list(): an empty folder list is a
+  // fact about the user's maps, and drawing every map at the top level on a
+  // hiccup would say something false about their collection.
+  async listFolders(){ return this._j('api/folders'); },
   async saveFolder(folder){
     if(!folder || !folder.id) throw new Error('A folder needs an id');
     // The same check both stores use, over the server's list. The server refuses
@@ -606,14 +609,16 @@ function mergeFolders(mine, theirs){
   }
   return [...byId.values()];
 }
-// A list of maps for the sidebar: pinned first, then most recently updated.
+// The order of any list of maps in the UI: pinned first, then most recently
+// updated. One comparator, because the sidebar, the quick menu and the folder tree
+// must not disagree about the order of the same rows.
 function mapOrder(a,b){ return (b.pinned?1:0)-(a.pinned?1:0) || (b.updated||0)-(a.updated||0); }
 // How many levels the sidebar nests, counting a folder at the top as level 1.
 // Ten is already more than a map list can show without becoming a maze, and
 // nobody builds one on purpose.
 const MAX_FOLDER_DEPTH = 10;
-// One index over the folder rows, built once per question. Four things ask it,
-// and they must not disagree:
+// One index over the folder rows, built once per question. Everything that has to
+// agree about a chain reads it:
 //   `live`          id -> row, for the folders that are not tombstones
 //   `walk(id)`      the stored links above `id`, nearest first, with `loop` set
 //                   when a link repeats and `liveLevels` counting the live rows
@@ -667,7 +672,7 @@ function folderLookup(folders){
     }
     return best;
   };
-  return { byId, live, walk, above, height, at: folderId => !folderId ? null : (live.has(folderId) ? folderId : above(folderId)) };
+  return { live, walk, above, height, at: folderId => !folderId ? null : (live.has(folderId) ? folderId : above(folderId)) };
 }
 // Why a folder cannot be filed where it was asked to go, or null when it can: it
 // would sit inside itself, or push its own subtree past MAX_FOLDER_DEPTH. A write
@@ -1303,6 +1308,10 @@ const CloudStore = {
     if(i>=0) this.folders[i]=row; else this.folders.push(row);
     await this._commitMerged('MindSpark: update _folders.json',
       ()=>[this._action('_folders.json', JSON.stringify(this.folders))], null);
+    // The retry re-reads the file. If that re-read found a tombstone for this
+    // folder, the merge kept the tombstone and this write carried none of our
+    // change: saying "saved" would be a lie the next refresh exposes.
+    if(!this.folders.some(f=>f.id===row.id && !f.deletedAt)) throw new Error('That folder was deleted on another device.');
     return row;
   },
   // opts.backup=false: a read that only looks (cross-map search). Every read
@@ -1483,10 +1492,17 @@ const CloudStore = {
   // a folder holding a hundred maps is one commit and cannot be left half-moved,
   // and child folders rise the same way.
   //
-  // `deleteMaps` is the explicit choice to take the maps with it. Only the maps
-  // filed directly in this folder: a child folder is not being deleted, so its
-  // maps go with it to the parent. They go through the same tombstones a single
-  // delete writes, in the same commit.
+  // `deleteMaps` is the explicit choice, and it takes the maps drawn in this
+  // folder - which includes one filed in a subfolder that was deleted earlier,
+  // because folderTree() shows it here (folderLookup().at() is the same
+  // resolution). A child folder that is still alive is not being deleted, so it
+  // and its maps move up to the parent. The batch goes through the same tombstones
+  // a single delete writes, in the same commit.
+  //
+  // The caller owns one thing this layer cannot: a map that is open has a
+  // debounced save, and that save landing after the delete puts the map back.
+  // The folder delete in the sidebar must hold it first, the way
+  // deleteMapEverywhere() does for a single map.
   async removeFolder(id, opts={}){
     const folder=this.folders.find(f=>f.id===id && !f.deletedAt);
     if(!folder) return 0;
@@ -8505,7 +8521,7 @@ async function refreshList(){
     else idx.unshift(local);
   }
   // Pinned maps first, then most-recently-updated.
-  idx.sort((a,b)=> (b.pinned?1:0)-(a.pinned?1:0) || (b.updated||0)-(a.updated||0));
+  idx.sort(mapOrder);
   const list=$('#mapList'); list.innerHTML='';
   (idx||[]).forEach(m=>{
     const el=document.createElement('div');
@@ -16616,7 +16632,7 @@ function minimalSubPlacement(rect, subW, subH, vw, vh, menuLeft, menuRight){
       const at=idx.findIndex(m=>m.id===map.id);
       if(at>=0) idx[at]={...idx[at],...local}; else idx.unshift(local);
     }
-    idx.sort((a,b)=>(b.pinned?1:0)-(a.pinned?1:0)||(b.updated||0)-(a.updated||0));
+    idx.sort(mapOrder);
     const add=item=>{
       const el=document.createElement('button');
       el.type='button'; el.className='mm-item'+(item.active?' active':'');
