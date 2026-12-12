@@ -722,14 +722,17 @@ function folderTree(folders, maps){
 // then the maps filed in none, each carrying the `aria-level` its treeitem needs
 // and whether it is the open map. A pure function, so the shape (nesting, level,
 // fold, what is hidden) can be checked without a browser; `folderTree()` decides
-// where each row hangs. A collapsed folder keeps its children out of the list
-// entirely, which is what its `aria-expanded="false"` tells a screen reader.
+// where each row hangs. A collapsed folder still carries its children: the
+// `collapsed` class hides them (display:none, so they leave the accessibility
+// tree too, as `aria-expanded="false"` says), and unfolding in place then has
+// rows to show. Leaving them out made a folder folded at draw time impossible
+// to open again until something else redrew the list.
 function sidebarView(tree, isCollapsed, activeId){
   const mapNode=(m, level)=>({ kind:'map', id:m.id, level, label:m.title||'Untitled', color:m.color||'#e0613a', pinned:!!m.pinned, active:m.id===activeId, children:[] });
   const build=(f, level)=>{
-    const node={ kind:'folder', id:f.id, level, label:f.name||'Folder', expanded:!isCollapsed(f.id), hasKids:!!(f.children.length||f.maps.length), children:[] };
-    if(node.expanded) node.children=f.children.map(c=>build(c, level+1)).concat(f.maps.map(m=>mapNode(m, level+1)));
-    return node;
+    const hasKids=!!(f.children.length||f.maps.length);
+    return { kind:'folder', id:f.id, level, label:f.name||'Folder', expanded:!hasKids || !isCollapsed(f.id), hasKids,
+      children:f.children.map(c=>build(c, level+1)).concat(f.maps.map(m=>mapNode(m, level+1))) };
   };
   return tree.folders.map(f=>build(f, 1)).concat(tree.maps.map(m=>mapNode(m, 1)));
 }
@@ -8625,6 +8628,14 @@ function sideMarkFocus(li){
   list.querySelectorAll('.ol-node[tabindex="0"]').forEach(r=>{ r.tabIndex=-1; });
   li.tabIndex=0;
 }
+// A row inside a folded folder is in the markup but not on screen, so it can
+// hold neither the focus nor the roving tab stop.
+function sideRowShown(li){
+  for(let p=li.parentElement; p; p=p.parentElement){
+    if(p.classList && p.classList.contains('ol-node') && p.classList.contains('collapsed')) return false;
+  }
+  return true;
+}
 // Draw the tree: rebuild only when the markup changed, put the roving tab stop
 // back where it was, and keep the focus on the same row across a rebuild.
 function drawSideTree(host, html, activeId){
@@ -8640,9 +8651,10 @@ function drawSideTree(host, html, activeId){
   }
   const rows=[...host.querySelectorAll('.ol-node')];
   rows.forEach(r=>{ r.tabIndex=-1; });
-  let stop=rows.find(r=>activeId && r.dataset.map===activeId) || rows[0] || null;
+  const shown=rows.filter(sideRowShown);
+  let stop=shown.find(r=>activeId && r.dataset.map===activeId) || shown[0] || null;
   const still=document.activeElement && document.activeElement.closest ? document.activeElement.closest('.ol-node') : null;
-  if(still && host.contains(still)) stop=still;
+  if(still && host.contains(still) && sideRowShown(still)) stop=still;
   if(stop) stop.tabIndex=0;
 }
 // Fold a folder in place: the class hides the subtree, which is exactly what a
@@ -8650,7 +8662,13 @@ function drawSideTree(host, html, activeId){
 function sideFoldRow(li, folded){
   if(!li || !li.dataset.folder) return;
   const next = folded===undefined ? !li.classList.contains('collapsed') : !!folded;
+  // Folding away the row that has the focus or the tab stop hands both to the
+  // folder, so the keyboard user is not left on a row that just disappeared.
+  const sub=next ? li.querySelector(':scope > .ol-sub') : null;
+  const hadFocus=!!(sub && sub.contains(document.activeElement));
+  if(sub && (hadFocus || sub.querySelector('.ol-node[tabindex="0"]'))) sideMarkFocus(li);
   olSetFolded(li, next);
+  if(hadFocus) li.focus();
   const folds=sideFolds();
   if(next) folds.add(li.dataset.folder); else folds.delete(li.dataset.folder);
   sideFoldsSave(folds);
@@ -8819,6 +8837,10 @@ async function deleteFolderConfirm(id, deleteMaps){
   await refreshSideTree();
   toast(deleteMaps ? 'Folder and '+maps+' deleted' : 'Folder deleted');
 }
+// The folder the store has filed a map in, copied onto this tab's copy of it.
+function takeStoredFolder(target, stored){
+  if(stored && stored.folderId) target.folderId=stored.folderId; else delete target.folderId;
+}
 // Every save this tab has waiting: the debounced one, retries, parked ones.
 function pendingSaveTargets(){
   const out=new Set();
@@ -8855,12 +8877,17 @@ async function deleteFolderEverywhere(id, opts={}){
   }
   // A held map survives iff the store still has it. Asked per map rather than
   // read off one list, because that list is exactly what the delete may have
-  // broken; a map that cannot be confirmed is not written back.
+  // broken; a map that cannot be confirmed is not written back. One that
+  // survives takes its folder from the store before it goes out: the delete
+  // filed it one level up, and writing back the copy held here would file it
+  // in the folder just deleted (server mode keeps no row for that, so the map
+  // would drop to the top level instead of the parent).
+  const settled=new Set();
   for(const t of held){
-    let alive=false;
-    try{ alive=!!(await Store.get(t.id)); }
+    let stored=null;
+    try{ stored=await Store.get(t.id); }
     catch(e){ console.warn('Could not check a held map after the folder delete:', e && e.message); }
-    if(alive){ _parkedSaves.delete(t); _runSave(t); }
+    if(stored){ takeStoredFolder(t, stored); settled.add(t); _parkedSaves.delete(t); _runSave(t); }
     else dropPendingSaves(t.id);
   }
   const after=await ids();
@@ -8868,6 +8895,12 @@ async function deleteFolderEverywhere(id, opts={}){
   // The open map may be one of them, and the canvas may not keep showing a map
   // that no longer exists (deleteMapEverywhere does the same for a single one).
   if(map && after && !after.has(map.id)){ map=null; render(); }
+  // The open map with no save waiting still carries the old folder in memory,
+  // and its next edit would save it back: take the store's here too.
+  else if(map && !map._cloudView && !settled.has(map)){
+    try{ const stored=await Store.get(map.id); if(stored) takeStoredFolder(map, stored); }
+    catch(e){ console.warn('Could not re-read the open map after the folder delete:', e && e.message); }
+  }
   _sideTreeHtml=null;                 // the tree changed: draw it even if it looks the same
 }
 

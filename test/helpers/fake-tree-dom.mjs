@@ -27,6 +27,7 @@ export class El {
   removeAttribute(k) { delete this.attrs[k]; }
   append(c) { c.parentElement = this; this.children.push(c); return c; }
   focus() { this.focused = true; }
+  contains(n) { for (; n; n = n.parentElement) if (n === this) return true; return false; }
   get firstElementChild() { return this.children[0] || null; }
   get lastElementChild() { return this.children.at(-1) || null; }
   sib(d) {
@@ -46,7 +47,7 @@ export class El {
   }
   querySelector(sel) {
     if (sel === ':scope > .ol-sub') return this.children.find(c => c.cls.has('ol-sub')) || null;
-    if (sel === '.ol-node') return this.querySelectorAll('.ol-node')[0] || null;
+    if (sel === '.ol-node' || sel === '.ol-node[tabindex="0"]') return this.querySelectorAll(sel)[0] || null;
     throw new Error('unsupported ' + sel);
   }
   querySelectorAll(sel) {

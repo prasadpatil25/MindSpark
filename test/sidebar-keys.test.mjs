@@ -170,6 +170,55 @@ describe('the sidebar half: what a row means', () => {
     assert.equal(folder.cls.has('collapsed'), true, 'a folder toggles instead of opening');
     assert.deepEqual(opened, ['m1']);
   });
+  // A folded folder's rows stay in the markup (so unfolding has them to show),
+  // which means a fold must not leave the keyboard on a row that is hidden.
+  describe('the keyboard and a fold', () => {
+    const tree = () => {
+      const top = group('ol-tree'); top.id = 'mapList';
+      const f = top.append(row('f1', 'ol-node side-folder')); f.dataset = { folder: 'f1' };
+      f.setAttribute('aria-expanded', 'true');
+      const sub = f.append(group('ol-sub'));
+      const inner = sub.append(row('m1', 'ol-node side-map')); inner.dataset = { map: 'm1' };
+      return { top, f, inner };
+    };
+    const withDoc = (localStorage, activeElement) => loadFns(
+      ['olSetFolded', 'sideFolds', 'sideFoldsSave', 'sideFoldRow', 'sideMarkFocus', 'sideRowShown'],
+      { SIDE_FOLDS_KEY, localStorage, document: { activeElement } },
+    );
+
+    test('a row inside a folded folder is not shown; folding it back in shows it', () => {
+      const { f, inner } = tree();
+      const { sideFoldRow, sideRowShown } = withDoc(storage(), null);
+      assert.equal(sideRowShown(inner), true);
+      sideFoldRow(f, true);
+      assert.equal(sideRowShown(inner), false);
+      assert.equal(sideRowShown(f), true, 'the folder itself stays');
+      sideFoldRow(f, false);
+      assert.equal(sideRowShown(inner), true);
+    });
+
+    test('folding away the row with the tab stop hands it, and the focus, to the folder', () => {
+      const { f, inner } = tree();
+      inner.tabIndex = 0;
+      const { sideFoldRow } = withDoc(storage(), inner);
+      sideFoldRow(f, true);
+      assert.equal(inner.tabIndex, -1);
+      assert.equal(f.tabIndex, 0);
+      assert.equal(f.focused, true, 'the focus was inside, so it moves too');
+    });
+
+    test('folding a branch the keyboard is not in leaves the tab stop alone', () => {
+      const { top, f, inner } = tree();
+      const other = top.append(row('m2', 'ol-node side-map')); other.dataset = { map: 'm2' };
+      other.tabIndex = 0;
+      const { sideFoldRow } = withDoc(storage(), other);
+      sideFoldRow(f, true);
+      assert.equal(other.tabIndex, 0);
+      assert.equal(f.tabIndex, -1);
+      assert.equal(f.focused, false);
+      assert.equal(inner.focused, false);
+    });
+  });
 });
 
 // Move is in the markup only when it has a legal target, so wiring it blind threw
