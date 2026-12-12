@@ -10,7 +10,7 @@ import {
   loadStore, gitlabNet, res, COMMITS, commits, actionsByPath, committed,
 } from './helpers/cloudstore-harness.mjs';
 
-const { folderTree } = loadFns(['folderTree'], {
+const { folderTree } = loadFns(['folderTree', 'folderLookup'], {
   mapOrder: (a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updated || 0) - (a.updated || 0),
   MAX_FOLDER_DEPTH: 10,
 });
@@ -144,6 +144,40 @@ describe('removeFolder - deleteMaps takes the maps with it', () => {
     assert.equal('maps/m2.json' in state.existing, true);
     const tree = folderTree(await CloudStore.listFolders(), await CloudStore.list());
     assert.deepEqual(lines(tree), ['b:m1,m2'], 'b rises to the top level with its maps');
+  });
+
+  test('takes the maps the tree draws in the folder, including one filed in a deleted subfolder', async () => {
+    // X holds C, and C was deleted earlier. A map filed in C is drawn inside X, so
+    // "delete X and its maps" has to take it: filtering on `folderId === 'x'` left
+    // it behind and it reappeared in X's parent instead.
+    const { fetchImpl, state } = gitlabNet({
+      '_folders.json': JSON.stringify([
+        { id: 'x', name: 'X', parentId: null, updated: 1 },
+        { id: 'c', name: 'C', parentId: 'x', updated: 1, deletedAt: 2 },
+        { id: 'keep', name: 'Keep', parentId: null, updated: 1 },
+      ]),
+      '_index.json': JSON.stringify([
+        { id: 'inC', title: 'In C', updated: 3, folderId: 'c' },
+        { id: 'inX', title: 'In X', updated: 2, folderId: 'x' },
+        { id: 'elsewhere', title: 'Elsewhere', updated: 1, folderId: 'keep' },
+      ]),
+      'maps/inC.json': JSON.stringify({ id: 'inC', title: 'In C', folderId: 'c' }),
+      'maps/inX.json': JSON.stringify({ id: 'inX', title: 'In X', folderId: 'x' }),
+      'maps/elsewhere.json': JSON.stringify({ id: 'elsewhere', title: 'Elsewhere', folderId: 'keep' }),
+    });
+    const { CloudStore } = loadStore(fetchImpl);
+    await CloudStore.login('glpat-secret', 'gitlab', 'https://gitlab.com');
+
+    // What the tree shows in X, before the delete.
+    const before = folderTree(await CloudStore.listFolders(), await CloudStore.list());
+    assert.deepEqual(lines(before), ['keep:elsewhere', 'x:inC,inX'], 'sorted by name: Keep, then X');
+
+    assert.equal(await CloudStore.removeFolder('x', { deleteMaps: true }), 2);
+
+    assert.equal('maps/inC.json' in state.existing, false, 'the map drawn in X goes with it');
+    assert.equal('maps/inX.json' in state.existing, false);
+    assert.equal('maps/elsewhere.json' in state.existing, true, 'a map in another folder stays');
+    assert.deepEqual(JSON.parse(state.existing['_deleted.json']).sort(), ['inC', 'inX']);
   });
 
   test('the local backups of deleted maps go with them, so an offline copy cannot come back', async () => {

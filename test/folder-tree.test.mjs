@@ -7,7 +7,10 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadFns } from './helpers/load-app-fns.mjs';
 
-const { folderTree } = loadFns(['folderTree'], { mapOrder: (a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updated || 0) - (a.updated || 0), MAX_FOLDER_DEPTH: 10 });
+const { folderTree } = loadFns(['folderTree', 'folderLookup'], {
+  mapOrder: (a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updated || 0) - (a.updated || 0),
+  MAX_FOLDER_DEPTH: 10,
+});
 
 const folder = (id, parentId = null, over = {}) => ({ id, name: id, parentId, updated: 100, ...over });
 const map = (id, folderId, over = {}) => ({ id, title: id, updated: 100, ...(folderId ? { folderId } : {}), ...over });

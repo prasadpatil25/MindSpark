@@ -139,7 +139,10 @@ const ServerStore = {
   async listFolders(){ try{ return await this._j('api/folders'); }catch(e){ return []; } },
   async saveFolder(folder){
     if(!folder || !folder.id) throw new Error('A folder needs an id');
-    if(folder.parentId===folder.id) throw new Error('A folder cannot be filed inside itself');
+    // The same check both stores use, over the server's list. The server refuses
+    // the same moves, so this only decides who says it first.
+    const problem=folderMoveError(await this.listFolders(), folder.id, folder.parentId || null);
+    if(problem) throw new Error(problem);
     await this._j('api/folders',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({id:folder.id, name:folder.name, parentId:folder.parentId || null, updated:Date.now()})});
     return folder;
@@ -609,51 +612,97 @@ function mapOrder(a,b){ return (b.pinned?1:0)-(a.pinned?1:0) || (b.updated||0)-(
 // Ten is already more than a map list can show without becoming a maze, and
 // nobody builds one on purpose.
 const MAX_FOLDER_DEPTH = 10;
-// The tree the sidebar draws. Two situations can only be seen here, because they
-// are the result of two writers disagreeing and no write can prevent them: a map
-// filed into a folder that has since been deleted, and a parent chain that cannot
-// be walked (two devices each moved one folder inside the other, or nesting past
-// MAX_FOLDER_DEPTH). Both fall back to the nearest live folder above them, and to
-// the top level when there is none, so a map is never hidden because its folder
-// went away. Returns { folders, maps }: the top-level folders, and the maps filed
-// in none. Children are sorted here so every caller draws the same order.
-function folderTree(folders, maps){
-  const all=new Map((folders||[]).filter(f=>f && f.id).map(f=>[f.id, f]));
-  const live=new Map([...all].filter(([,f])=>!f.deletedAt));
-  // The nearest live folder above `id`. The walk continues to the top even after
-  // one is found: a loop further up still means no link in this chain can be
-  // trusted, and trusting the first live link would put two folders inside each
-  // other. Null also covers "too deep" and "reaches the top".
-  const liveAbove=id=>{
+// One index over the folder rows, built once per question. Four things ask it,
+// and they must not disagree:
+//   `live`          id -> row, for the folders that are not tombstones
+//   `walk(id)`      the stored links above `id`, nearest first, with `loop` set
+//                   when a link repeats and `liveLevels` counting the live rows
+//   `above(id)`     the nearest live folder above `id`, or null: a loop means no
+//                   link in the chain can be trusted, and a chain that would nest
+//                   past MAX_FOLDER_DEPTH is drawn flat
+//   `at(folderId)`  the live folder a MAP is drawn in (folderTree uses this)
+//   `height(id)`    how tall the subtree under `id` is (folderMoveError uses this)
+function folderLookup(folders){
+  const byId=new Map((folders||[]).filter(f=>f && f.id).map(f=>[f.id, f]));
+  const live=new Map([...byId].filter(([,f])=>!f.deletedAt));
+  const walk=id=>{
     const seen=new Set([id]);
-    let cur=(all.get(id)||{}).parentId, levels=0, nearest=null;
+    const out={ loop:false, ids:[], liveLevels:0 };
+    let cur=(byId.get(id)||{}).parentId;
     while(cur!=null){
-      if(seen.has(cur)) return null;
+      if(seen.has(cur)){ out.loop=true; return out; }
       seen.add(cur);
-      if(live.has(cur)){
-        // `levels` is this folder's own nesting depth, so the limit is read off
-        // the ancestors that are actually drawn, not off deleted ids in between.
-        if(++levels >= MAX_FOLDER_DEPTH) return null;
-        if(!nearest) nearest=cur;
-      }
-      cur=(all.get(cur)||{}).parentId;
+      const row=byId.get(cur);
+      if(!row) return out;                  // gone: the chain ends here
+      out.ids.push(cur);
+      if(live.has(cur)) out.liveLevels++;
+      cur=row.parentId;
     }
-    return nearest;
+    return out;
   };
+  const above=id=>{
+    const w=walk(id);
+    if(w.loop || w.liveLevels >= MAX_FOLDER_DEPTH) return null;
+    return w.ids.find(x=>live.has(x)) || null;
+  };
+  // How tall the subtree under `id` is, counting the folder itself. Deleted rows
+  // are not drawn, so they are not counted, and a loop is guarded rather than
+  // trusted: this only has to be a bound for the depth check.
+  const height=id=>{
+    const kids=new Map();
+    for(const f of live.values()){
+      const parentId=f.parentId || null;
+      if(!parentId) continue;
+      if(!kids.has(parentId)) kids.set(parentId, []);
+      kids.get(parentId).push(f.id);
+    }
+    let best=1;
+    const stack=[[id,1]], seen=new Set();
+    while(stack.length){
+      const [at, d]=stack.pop();
+      if(seen.has(at)) continue;
+      seen.add(at);
+      if(d>best) best=d;
+      for(const child of kids.get(at)||[]) stack.push([child, d+1]);
+    }
+    return best;
+  };
+  return { byId, live, walk, above, height, at: folderId => !folderId ? null : (live.has(folderId) ? folderId : above(folderId)) };
+}
+// Why a folder cannot be filed where it was asked to go, or null when it can: it
+// would sit inside itself, or push its own subtree past MAX_FOLDER_DEPTH. A write
+// that can tell should, because the tree can only flatten such a chain when it
+// reads it, and flattening is not what the user asked for. Both stores call this,
+// and server.js runs the same walk for POST /api/folders.
+function folderMoveError(folders, id, parentId){
+  if(parentId==null) return null;
+  if(parentId===id) return 'A folder cannot be filed inside itself.';
+  const look=folderLookup(folders);
+  const w=look.walk(parentId);
+  if(w.loop) return 'That would create a loop between folders.';
+  if(w.ids.includes(id)) return 'That would put the folder inside one of its own subfolders.';
+  // The subtree keeps its shape, so its height counts towards the limit.
+  if(w.liveLevels + look.height(id) > MAX_FOLDER_DEPTH)
+    return 'That would nest folders more than '+MAX_FOLDER_DEPTH+' levels deep.';
+  return null;
+}
+// The tree the sidebar draws: every live folder nested, each with the maps filed
+// in it, plus the maps filed in none. A map filed into a folder that has since
+// been deleted is drawn in the nearest live folder above it, and a folder whose
+// chain cannot be walked is drawn at the top, so neither can hide a map.
+function folderTree(folders, maps){
+  const look=folderLookup(folders);
   const nodes=new Map();
-  for(const f of live.values()) nodes.set(f.id, { id:f.id, name:f.name||'Folder', updated:f.updated||0, children:[], maps:[] });
+  for(const f of look.live.values()) nodes.set(f.id, { id:f.id, name:f.name||'Folder', updated:f.updated||0, children:[], maps:[] });
   const roots=[];
   for(const node of nodes.values()){
-    const parentId=liveAbove(node.id);
+    const parentId=look.above(node.id);
     if(parentId) nodes.get(parentId).children.push(node); else roots.push(node);
   }
-  // A map's `folderId` may name a folder that is gone. liveAbove() is the same
-  // resolution the folders use, so one broken chain cannot separate a map from
-  // the folder it was filed in.
   const loose=[];
   for(const m of (maps||[])){
     if(!m || !m.id) continue;
-    const target = m.folderId ? (live.has(m.folderId) ? m.folderId : liveAbove(m.folderId)) : null;
+    const target=look.at(m.folderId);
     if(target) nodes.get(target).maps.push(m); else loose.push(m);
   }
   const byName=(a,b)=> String(a.name||'').toLowerCase().localeCompare(String(b.name||'').toLowerCase()) || String(a.id).localeCompare(String(b.id));
@@ -1242,13 +1291,16 @@ const CloudStore = {
   // by id, so no map is rewritten for this and nothing can be left half-moved.
   async saveFolder(folder){
     if(!folder || !folder.id) throw new Error('A folder needs an id');
-    if(folder.parentId===folder.id) throw new Error('A folder cannot be filed inside itself');
-    const row={ id:folder.id, name:folder.name || 'Folder', parentId:folder.parentId || null, updated:Date.now() };
     // Read before writing: if this folder was deleted on another device while
     // this tab still showed it, writing its row back would resurrect it, and the
     // maps filed under it with it. The tombstone is final (mergeFolders).
     await this._mergedFolders();
-    if(this.folders.some(f=>f.id===row.id && f.deletedAt)) throw new Error('That folder was deleted on another device.');
+    if(this.folders.some(f=>f.id===folder.id && f.deletedAt)) throw new Error('That folder was deleted on another device.');
+    // Checked against the merged list, not this tab's view: the folder it would
+    // be filed under may be a subfolder that only exists on another device.
+    const problem=folderMoveError(this.folders, folder.id, folder.parentId || null);
+    if(problem) throw new Error(problem);
+    const row={ id:folder.id, name:folder.name || 'Folder', parentId:folder.parentId || null, updated:Date.now() };
     const i=this.folders.findIndex(f=>f.id===row.id);
     if(i>=0) this.folders[i]=row; else this.folders.push(row);
     await this._commitMerged('MindSpark: update _folders.json',
@@ -1440,7 +1492,12 @@ const CloudStore = {
   async removeFolder(id, opts={}){
     const folder=this.folders.find(f=>f.id===id && !f.deletedAt);
     if(!folder) return 0;
-    const taking=opts.deleteMaps ? this.index.filter(m=>m.folderId===id).map(m=>m.id) : [];
+    // The maps the tree draws inside this folder, which is not the same set as the
+    // rows whose `folderId` names it: a map filed in a subfolder that was deleted
+    // earlier is drawn here too, and "delete its maps" has to mean what the user
+    // is looking at. folderLookup().at() is the resolution folderTree() uses.
+    const look=folderLookup(this.folders);
+    const taking=opts.deleteMaps ? this.index.filter(m=>m.id && look.at(m.folderId)===id).map(m=>m.id) : [];
     const gone=new Set(taking);
     const prevFolders=this.folders, prevIndex=this.index, prevDeleted=this.deleted;
     const now=Date.now();

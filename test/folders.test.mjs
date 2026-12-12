@@ -9,7 +9,7 @@ import {
   loadStore, gitlabNet, net, res, only, b64, commits, committed, actionsByPath,
 } from './helpers/cloudstore-harness.mjs';
 
-const { mergeFolders } = loadFns(['mergeFolders']);
+const { mergeFolders, folderMoveError } = loadFns(['mergeFolders', 'folderMoveError', 'folderLookup'], { MAX_FOLDER_DEPTH: 10 });
 const folder = (id, over = {}) => ({ id, name: 'folder ' + id, parentId: null, updated: 100, ...over });
 const byId = rows => Object.fromEntries(rows.map(f => [f.id, f]));
 
@@ -40,6 +40,56 @@ describe('mergeFolders - one row per id, and a delete is final', () => {
   test('ids only one side has survive, and rows without an id are dropped', () => {
     const merged = byId(mergeFolders([folder('a'), null, { name: 'no id' }], [folder('b')]));
     assert.deepEqual(Object.keys(merged).sort(), ['a', 'b']);
+  });
+});
+
+// A move that a single write can see is wrong is refused, not stored: folderTree()
+// can only flatten a bad chain, and flattening is not what the user asked for. The
+// same three rules run on the server for POST /api/folders.
+describe('folderMoveError - what a write refuses before it lands', () => {
+  const kid = (id, parentId, over = {}) => folder(id, { parentId, ...over });
+  const chain = n => { const out = []; for (let i = 1; i <= n; i++) out.push(kid('f' + i, i === 1 ? null : 'f' + (i - 1))); return out; };
+
+  test('a folder cannot be filed inside itself', () => {
+    assert.match(folderMoveError([folder('a')], 'a', 'a'), /inside itself/);
+  });
+
+  test('a folder cannot be filed inside its own subfolder, however deep', () => {
+    const folders = [folder('a'), kid('b', 'a'), kid('c', 'b')];
+    assert.match(folderMoveError(folders, 'a', 'b'), /own subfolders/);
+    assert.match(folderMoveError(folders, 'a', 'c'), /own subfolders/);
+  });
+
+  test('a move that would close a loop through a third folder is refused', () => {
+    // c is under b, b is under a, and the user drags a under c.
+    assert.match(folderMoveError([folder('a'), kid('b', 'a'), kid('c', 'b')], 'a', 'c'), /own subfolders/);
+  });
+
+  test('a move past the depth limit is refused, counting the subtree being carried', () => {
+    // f1..f9 are nine levels; moving f9 (with its child) under f9 is refused both
+    // because it would close a loop and, one level up, because it would be too deep.
+    const nine = chain(9);
+    assert.match(folderMoveError(nine, 'f8', 'f9'), /own subfolders/);
+    const twelve = chain(12);
+    assert.match(folderMoveError(twelve, 'f12', 'f11'), /own subfolders|deep/);
+    // A three-deep subtree carried under a folder at level 9 would end at level 12.
+    const folds = chain(9).concat([kid('s1', 'f9'), kid('s2', 's1'), kid('s3', 's2')]);
+    assert.match(folderMoveError(folds, 's1', 'f9'), /more than 10 levels/);
+    // The same subtree one level higher is fine: it ends at level 10.
+    const fits = chain(8).concat([kid('s1', 'f8'), kid('s2', 's1'), kid('s3', 's2')]);
+    assert.equal(folderMoveError(fits, 's1', 'f8'), null);
+  });
+
+  test('an ordinary move is allowed, including to the top level and through tombstones', () => {
+    assert.equal(folderMoveError([folder('a'), kid('b', 'a'), folder('c')], 'c', 'a'), null);
+    assert.equal(folderMoveError([folder('a'), kid('b', 'a')], 'b', null), null);
+    // A tombstone in the chain is stepped over, so it does not count as a level.
+    const withDead = [folder('a'), kid('dead', 'a', { deletedAt: 5 }), kid('b', 'dead')];
+    assert.equal(folderMoveError(withDead, 'b', 'a'), null);
+  });
+
+  test('a loop that already exists in the data is not mistaken for a valid move', () => {
+    assert.match(folderMoveError([kid('a', 'b'), kid('b', 'a'), folder('c')], 'c', 'a'), /loop/);
   });
 });
 
@@ -301,7 +351,7 @@ describe('ServerStore - the same three calls, against the server API', () => {
       const [status, body] = respond(calls.at(-1));
       return { ok: status < 400, status, json: async () => body };
     };
-    const ServerStore = loadConst('ServerStore', { fetch, appUrl: u => '/' + u });
+    const ServerStore = loadConst('ServerStore', { fetch, appUrl: u => '/' + u, folderMoveError });
     return { ServerStore, calls };
   }
 
@@ -315,21 +365,27 @@ describe('ServerStore - the same three calls, against the server API', () => {
   });
 
   test('a folder is created or moved with one POST carrying the whole row', async () => {
-    const { ServerStore, calls } = harness(() => [201, { ok: true }]);
+    const { ServerStore, calls } = harness(c => (c.method === 'GET' ? [200, []] : [201, { ok: true }]));
     await ServerStore.saveFolder({ id: 'f1', name: 'Work' });
-    assert.equal(calls[0].method, 'POST');
-    assert.equal(calls[0].url, '/api/folders');
+    assert.deepEqual(calls.map(c => c.method), ['GET', 'POST'], 'the move is checked against the list the server holds first');
+    const post = calls.find(c => c.method === 'POST');
+    assert.equal(post.url, '/api/folders');
     assert.deepEqual(
-      { id: calls[0].body.id, name: calls[0].body.name, parentId: calls[0].body.parentId },
+      { id: post.body.id, name: post.body.name, parentId: post.body.parentId },
       { id: 'f1', name: 'Work', parentId: null },
     );
-    assert.equal(typeof calls[0].body.updated, 'number', 'the row is sortable without a server clock');
+    assert.equal(typeof post.body.updated, 'number', 'the row is sortable without a server clock');
   });
 
-  test('a refused folder write surfaces, and a folder cannot be filed in itself', async () => {
-    const { ServerStore } = harness(() => [400, { error: 'missing or unusable folder id' }]);
+  test('a refused folder write surfaces, and a bad move never reaches the server', async () => {
+    const listed = [{ id: 'a', name: 'A', parentId: null, updated: 1 }, { id: 'b', name: 'B', parentId: 'a', updated: 1 }];
+    const { ServerStore, calls } = harness(c => (c.method === 'GET' ? [200, listed] : [400, { error: 'nope' }]));
     await assert.rejects(ServerStore.saveFolder({ id: 'f1', name: 'x' }), /400/);
-    await assert.rejects(ServerStore.saveFolder({ id: 'f1', parentId: 'f1' }), /inside itself/);
+
+    calls.length = 0;
+    await assert.rejects(ServerStore.saveFolder({ id: 'a', name: 'A', parentId: 'b' }), /own subfolders/);
+    assert.equal(calls.some(c => c.method === 'POST'), false, 'the check runs before any write');
+    await assert.rejects(ServerStore.saveFolder({ id: 'a', parentId: 'a' }), /inside itself/);
   });
 
   test('deleting asks the server to move by default, and reports what it took', async () => {
