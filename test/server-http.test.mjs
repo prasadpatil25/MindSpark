@@ -571,6 +571,29 @@ describe('self-hosted server - folders', () => {
     assert.equal((await folders()).some(f => f.id === 'q'), false);
   });
 
+  // Two rules that live in two files and have quietly diverged twice already in
+  // this repository's history (a setting named before it existed, a list column
+  // never returned). They are cheap to pin.
+  test('every statement that writes a map bumps its revision', () => {
+    const src = readFileSync(join(ROOT, 'server.js'), 'utf8');
+    const writes = src.match(/UPDATE maps SET [^']+/g) || [];
+    assert.ok(writes.length >= 3, 'the map writes are still here to check');
+    for (const sql of writes) {
+      assert.match(sql, /rev=rev\+1/,
+        'a write that a tab holding the map cannot notice: ' + sql);
+    }
+  });
+
+  test('the depth limit is the same number as the one the sidebar checks against', () => {
+    const app = readFileSync(join(ROOT, 'public', 'app.js'), 'utf8');
+    const server = readFileSync(join(ROOT, 'server.js'), 'utf8');
+    const inApp = /const MAX_FOLDER_DEPTH = (\d+);/.exec(app);
+    const inServer = /const FOLDER_DEPTH = (\d+);/.exec(server);
+    assert.ok(inApp && inServer, 'both sides declare the limit');
+    assert.equal(inApp[1], inServer[1],
+      'a folder the server accepts has to be one the sidebar can draw, and the other way round');
+  });
+
   test('deleting a folder that is already gone is a 404, not a silent success', async () => {
     assert.equal((await json('DELETE', '/api/folders/never-was')).status, 404);
   });
