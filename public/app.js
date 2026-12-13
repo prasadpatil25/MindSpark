@@ -140,14 +140,22 @@ const ServerStore = {
   // fact about the user's maps, and drawing every map at the top level on a
   // hiccup would say something false about their collection.
   async listFolders(){ return this._j('api/folders'); },
+  // Only the fields `folder` names are sent (see folderPatched()): the server
+  // keeps the stored value of any it leaves out.
   async saveFolder(folder){
     if(!folder || !folder.id) throw new Error('A folder needs an id');
-    // The same check both stores use, over the server's list. The server refuses
-    // the same moves, so this only decides who says it first.
-    const problem=folderMoveError(await this.listFolders(), folder.id, folder.parentId || null);
-    if(problem) throw new Error(problem);
-    await this._j('api/folders',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({id:folder.id, name:folder.name, parentId:folder.parentId || null, updated:Date.now()})});
+    const moving=Object.prototype.hasOwnProperty.call(folder, 'parentId');
+    const body={ id:folder.id, updated:Date.now() };
+    if(Object.prototype.hasOwnProperty.call(folder, 'name')) body.name=folder.name;
+    if(moving){
+      // The same check both stores use, over the server's list. The server refuses
+      // the same moves, so this only decides who says it first; a rename moves
+      // nothing and needs neither the check nor the read.
+      const problem=folderMoveError(await this.listFolders(), folder.id, folder.parentId || null);
+      if(problem) throw new Error(problem);
+      body.parentId=folder.parentId || null;
+    }
+    await this._j('api/folders',{method:'POST',headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
     return folder;
   },
   // Returns how many maps went with it (0 unless `deleteMaps`). A folder another
@@ -693,6 +701,21 @@ function folderMoveError(folders, id, parentId){
   if(parentLevel + look.height(id) > MAX_FOLDER_DEPTH)
     return 'That would nest folders more than '+MAX_FOLDER_DEPTH+' levels deep.';
   return null;
+}
+// The row a folder write leaves behind. A write names only what it changes: a
+// rename carries `name`, a move carries `parentId`. Whatever it leaves out keeps
+// the stored value, so a write made from a stale view of the folder cannot carry
+// the other field back: renaming a folder that another tab or device had just
+// moved used to move it back, because the rename sent the whole row it last saw.
+// A new folder (no stored row) gets the defaults.
+function folderPatched(stored, patch, now){
+  const has=k=>Object.prototype.hasOwnProperty.call(patch, k);
+  return {
+    id: patch.id,
+    name: (has('name') ? patch.name : stored && stored.name) || 'Folder',
+    parentId: (has('parentId') ? patch.parentId : stored && stored.parentId) || null,
+    updated: now,
+  };
 }
 // The tree the sidebar draws: every live folder nested, each with the maps filed
 // in it, plus the maps filed in none. A map filed into a folder that has since
@@ -1320,11 +1343,17 @@ const CloudStore = {
     // maps filed under it with it. The tombstone is final (mergeFolders).
     await this._mergedFolders();
     if(this.folders.some(f=>f.id===folder.id && f.deletedAt)) throw new Error('That folder was deleted on another device.');
+    // The change lands on the row just read, not on the one this tab last saw, so
+    // a rename keeps a move made elsewhere and the other way round. What is left
+    // is the moment between that read and the commit: a write landing there is
+    // merged per row (mergeFolders), and the newer row wins whole.
+    const row=folderPatched(this.folders.find(f=>f.id===folder.id) || null, folder, Date.now());
     // Checked against the merged list, not this tab's view: the folder it would
     // be filed under may be a subfolder that only exists on another device.
-    const problem=folderMoveError(this.folders, folder.id, folder.parentId || null);
-    if(problem) throw new Error(problem);
-    const row={ id:folder.id, name:folder.name || 'Folder', parentId:folder.parentId || null, updated:Date.now() };
+    if(Object.prototype.hasOwnProperty.call(folder, 'parentId')){
+      const problem=folderMoveError(this.folders, row.id, row.parentId);
+      if(problem) throw new Error(problem);
+    }
     const i=this.folders.findIndex(f=>f.id===row.id);
     if(i>=0) this.folders[i]=row; else this.folders.push(row);
     await this._commitMerged('MindSpark: update _folders.json',
@@ -8921,17 +8950,17 @@ async function renameFolder(id){
   if(!entry) return;
   const name=(prompt('Folder name', entry.name)||'').trim();
   if(!name || name===entry.name) return;
-  try{ await Store.saveFolder({ ...entry, name }); }
+  // The name alone: this tab's copy of the row may be stale, and sending its
+  // parent too would undo a move made elsewhere (folderPatched()).
+  try{ await Store.saveFolder({ id, name }); }
   catch(e){ toast('Could not rename the folder: '+sideMsg(e)); return; }
   await refreshSideTree();
 }
+// The folder lives on the map, like the pin, so it is set the same way: on every
+// copy this tab holds, or, when the save fails, on none (setMapField()).
 async function moveMapTo(id, folderId){
-  const target=(map && map.id===id) ? map : await Store.get(id);
-  if(!target){ toast('Could not open map'); return; }
-  if(folderId) target.folderId=folderId; else delete target.folderId;
-  try{ await Store.save(target); }
-  catch(e){ toast('Could not move the map: '+sideMsg(e)); return; }
-  if(map && map.id===id){ if(folderId) map.folderId=folderId; else delete map.folderId; }
+  try{ await setMapField(id, 'folderId', ()=>folderId || null); }
+  catch(e){ console.warn('Could not move the map:', e && e.message); toast('Could not move the map: '+sideMsg(e)); return; }
   refreshList();
   toast(folderId ? 'Map moved' : 'Map moved to the top level');
 }
@@ -8940,7 +8969,7 @@ async function moveFolderTo(id, parentId){
   if(!entry) return;
   const problem=folderMoveError(_foldersCache, id, parentId || null);
   if(problem){ toast(problem); return; }
-  try{ await Store.saveFolder({ ...entry, parentId: parentId || null }); }
+  try{ await Store.saveFolder({ id, parentId: parentId || null }); }   // the parent alone, as rename sends the name alone
   catch(e){ toast('Could not move the folder: '+sideMsg(e)); return; }
   if(parentId){ const folds=sideFolds(); folds.delete(parentId); sideFoldsSave(folds); }
   await refreshSideTree();
@@ -9075,12 +9104,15 @@ async function deleteFolderEverywhere(id, opts={}){
   // filed it one level up, and writing back the copy held here would file it
   // in the folder just deleted (server mode keeps no row for that, so the map
   // would drop to the top level instead of the parent).
-  const settled=new Set();
+  // The folder goes to every copy of that map this tab holds, not only the held
+  // one: a copy in another tab that kept the old folder would save it back.
+  const settled=new Set();            // map ids whose copies already have it
+  const takeEverywhere=(mapId, stored)=>{ for(const c of _mapCopies(mapId)) takeStoredFolder(c, stored); settled.add(mapId); };
   for(const t of held){
     let stored=null;
     try{ stored=await Store.get(t.id); }
     catch(e){ console.warn('Could not check a held map after the folder delete:', e && e.message); }
-    if(stored){ takeStoredFolder(t, stored); settled.add(t); _parkedSaves.delete(t); _runSave(t); }
+    if(stored){ takeStoredFolder(t, stored); takeEverywhere(t.id, stored); _parkedSaves.delete(t); _runSave(t); }
     else dropPendingSaves(t.id);
   }
   const after=await ids();
@@ -9088,11 +9120,15 @@ async function deleteFolderEverywhere(id, opts={}){
   // The open map may be one of them, and the canvas may not keep showing a map
   // that no longer exists (deleteMapEverywhere does the same for a single one).
   if(map && after && !after.has(map.id)){ map=null; render(); }
-  // The open map with no save waiting still carries the old folder in memory,
-  // and its next edit would save it back: take the store's here too.
-  else if(map && !map._cloudView && !settled.has(map)){
-    try{ const stored=await Store.get(map.id); if(stored) takeStoredFolder(map, stored); }
-    catch(e){ console.warn('Could not re-read the open map after the folder delete:', e && e.message); }
+  // A map open here (on the canvas or in a tab) with no save waiting still
+  // carries the deleted folder in memory, and its next edit would save it back:
+  // in server mode that files it under a folder that no longer exists, so it
+  // drops to the top level instead of the parent. Only maps filed in that folder
+  // can have moved, so only those are re-read.
+  const open=[map, ..._tabs.map(t=>t.map)].filter(m=>m && !m._cloudView && m.folderId===id && !settled.has(m.id));
+  for(const mapId of new Set(open.map(m=>m.id))){
+    try{ const stored=await Store.get(mapId); if(stored) takeEverywhere(mapId, stored); }
+    catch(e){ console.warn('Could not re-read a map open here after the folder delete:', e && e.message); }
   }
   _sideTreeHtml=null;                 // the tree changed: draw it even if it looks the same
 }
@@ -9172,18 +9208,47 @@ function drawSideShared(host){
 
 function escapeHtml(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 
+// Set something stored on map `id` that is not an edit of its content (its pin,
+// its folder), on the stored map and on every copy this tab holds, or on none.
+// `valueFor(map)` gives the new value; a falsy one removes the field. Returns it.
+//  - Every copy: a background tab kept the old value, and its next save, which
+//    the store no longer sees as stale, undid the change.
+//  - Or none: the change is made on the copies before the save, so a save that
+//    goes out meanwhile carries it too; if the save fails, every copy is put
+//    back, or the next autosave would make the change the user was told failed.
+//  - Saves of the map waiting to go out are held and one on the wire is waited
+//    for (as deleteMapEverywhere does), so none lands in between, and the held
+//    ones go out afterwards carrying whatever the copies ended up with.
+// Throws what the store threw (or that the map could not be read); the caller
+// says what failed.
+async function setMapField(id, key, valueFor){
+  holdPendingSaves(id);
+  const release=()=>_parkedSaves.forEach(t=>{ if(t.id===id){ _parkedSaves.delete(t); _runSave(t); } });
+  try{
+    for(let f=_saveFlights.get(id); f; f=_saveFlights.get(id)){
+      try{ await f; }catch(e){}                    // its own failure is the runner's to report
+      if(_saveFlights.get(id)===f) _saveFlights.delete(id);
+    }
+    // What is saved is the open map, or else the store's own copy: a background
+    // tab's copy may hold edits of its own, and those are its save's to send.
+    const target=(map && map.id===id) ? map : await Store.get(id);
+    if(!target) throw new Error('Could not open map');
+    const all=[target, ..._mapCopies(id).filter(c=>c!==target)];
+    const value=valueFor(target);
+    const before=all.map(c=>[c, Object.prototype.hasOwnProperty.call(c, key), c[key]]);
+    const put=(c, had, v)=>{ if(had) c[key]=v; else delete c[key]; };
+    all.forEach(c=>put(c, !!value, value));
+    try{ await Store.save(target); }
+    catch(e){ before.forEach(([c, had, v])=>put(c, had, v)); throw e; }
+    return value;
+  } finally { release(); }
+}
 // Pin/unpin a map so it stays at the top of the sidebar (works on any map, not
 // only the open one). Pin state lives on the map and is mirrored into the index.
 async function togglePin(id){
-  const target = (map && map.id===id) ? map : await Store.get(id);
-  if(!target){ toast('Could not open map'); return; }
-  const now = !target.pinned;
-  if(now) target.pinned = true; else delete target.pinned;
-  try{ await Store.save(target); }
-  catch(e){ toast('Could not update pin'); return; }
-  // Every copy this tab holds gets the pin too. A background tab kept the old
-  // value, and its next save, which the store no longer sees as stale, undid it.
-  for(const c of _mapCopies(id)){ if(now) c.pinned=true; else delete c.pinned; }
+  let now;
+  try{ now=await setMapField(id, 'pinned', m=>!m.pinned); }
+  catch(e){ console.warn('Could not update the pin:', e && e.message); toast('Could not update pin'); return; }
   refreshList();
   toast(now ? 'Pinned to top' : 'Unpinned');
 }

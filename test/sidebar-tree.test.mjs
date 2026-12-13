@@ -100,14 +100,8 @@ describe('a folder delete: the folder a surviving map is filed in', () => {
     takeStoredFolder(copy, { id: 'm1' });
     assert.equal('folderId' in copy, false);
   });
-  // The delete itself needs a store and the save queue, so what is pinned here
-  // is that both copies this tab holds take the store's folder: a held save
-  // before it goes back out, and the open map, whose next edit would save it.
-  test('deleteFolderEverywhere settles the held saves and the open map', () => {
-    const src = extractFunction('deleteFolderEverywhere');
-    assert.match(src, /takeStoredFolder\(t, stored\)[^\n]*_runSave\(t\)/, 'before the held save is sent');
-    assert.match(src, /takeStoredFolder\(map, stored\)/, 'and on the open map');
-  });
+  // What the delete does with the copies this tab holds is run against the save
+  // queue in delete-and-shared-saves.test.mjs.
 });
 
 describe('sidebarView - row state', () => {

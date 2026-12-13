@@ -523,6 +523,20 @@ describe('self-hosted server - folders', () => {
     assert.ok(rows.every(f => typeof f.updated === 'number'), 'the list is sortable without reading the maps');
   });
 
+  test('a write keeps the fields it leaves out, so a stale tab cannot undo another\'s change', async () => {
+    assert.equal((await json('POST', '/api/folders', { id: 'pa', name: 'Parent', parentId: null })).status, 201);
+    assert.equal((await json('POST', '/api/folders', { id: 'pk', name: 'Kid', parentId: null })).status, 201);
+    // One tab files pk under pa; another, which still shows it at the top, renames it.
+    assert.equal((await json('POST', '/api/folders', { id: 'pk', parentId: 'pa' })).status, 201);
+    assert.equal((await json('POST', '/api/folders', { id: 'pk', name: 'Kid renamed' })).status, 201);
+    let row = (await folders()).find(f => f.id === 'pk');
+    assert.deepEqual([row.name, row.parentId], ['Kid renamed', 'pa'], 'the rename keeps the move');
+    // And a move keeps a rename made meanwhile.
+    assert.equal((await json('POST', '/api/folders', { id: 'pk', parentId: null })).status, 201);
+    row = (await folders()).find(f => f.id === 'pk');
+    assert.deepEqual([row.name, row.parentId], ['Kid renamed', null], 'the move keeps the rename');
+  });
+
   test('a folder cannot be its own parent, and an id has to be a path segment', async () => {
     assert.equal((await json('POST', '/api/folders', { id: 'fc', parentId: 'fc' })).status, 400);
     assert.equal((await json('POST', '/api/folders', { id: '../etc', name: 'x' })).status, 400);
