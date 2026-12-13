@@ -1177,6 +1177,14 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
   #mapList .folder-row .ol-twist{flex:0 0 14px;width:14px;text-align:center;color:var(--ink-soft);font-size:10px;user-select:none;transition:transform .15s ease}
   #mapList .folder-row .ol-twist.ol-leaf{visibility:hidden}
   #mapList .ol-node.collapsed > .folder-row .ol-twist{transform:rotate(-90deg)}
+  /* Drag to file a row: the source fades, the folder it would enter is outlined,
+     and the empty tail of the tree is outlined as "the top level". */
+  #mapList .ol-node.dragging > .map-item{opacity:.45}
+  #mapList .ol-node.drop-target > .map-item{outline:2px dashed var(--accent);outline-offset:-2px;border-radius:10px}
+  #sideTree.drop-top{outline:2px dashed var(--accent);outline-offset:2px;border-radius:10px}
+  /* The tree is only as tall as its rows, so the space under them belongs to
+     this container: give it a floor to drop onto when the list is short. */
+  #sideTree{min-height:44px}
   .map-item{display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:10px;margin:2px 0;cursor:pointer;position:relative}
   .map-item:hover{background:var(--hover)}
   .map-item.active{background:var(--chrome);box-shadow:var(--shadow)}

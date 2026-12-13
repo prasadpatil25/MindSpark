@@ -8630,12 +8630,12 @@ function sideRowHtml(n){
     const exp=n.hasKids?' aria-expanded="'+(n.expanded?'true':'false')+'"':'';
     const kids=n.children.length?'<ul class="ol-sub" role="group">'+n.children.map(sideRowHtml).join('')+'</ul>':'';
     return '<li class="ol-node side-folder'+(n.expanded?'':' collapsed')+'" role="treeitem" data-folder="'+escapeHtml(n.id)+'"'
-      +' aria-level="'+n.level+'" aria-selected="false"'+exp+' tabindex="-1">'
+      +' aria-level="'+n.level+'" aria-selected="false"'+exp+' draggable="true" tabindex="-1">'
       +'<div class="ol-row map-item folder-row">'+twist+'<span class="nm">'+escapeHtml(n.label)+'</span>'+menu+'</div>'
       +kids+'</li>';
   }
   return '<li class="ol-node side-map" role="treeitem" data-map="'+escapeHtml(n.id)+'" aria-level="'+n.level+'"'
-    +' aria-selected="'+(n.active?'true':'false')+'" tabindex="-1">'
+    +' aria-selected="'+(n.active?'true':'false')+'" draggable="true" tabindex="-1">'
     +'<div class="ol-row map-item'+(n.active?' active':'')+(n.pinned?' pinned':'')+'">'
     +'<span class="dot" style="background:'+escapeHtml(n.color)+'"></span>'
     +'<span class="nm">'+escapeHtml(n.label)+'</span>'+menu+'</div></li>';
@@ -8707,6 +8707,7 @@ function sideActivateRow(li){
   if(li.dataset.map && (!map || map.id!==li.dataset.map)) loadMap(li.dataset.map);
 }
 function sideClick(e){
+  if(Date.now()-_sideDragAt < 300) return;        // the click a finished drag leaves behind
   const tw=e.target.closest('.ol-twist');
   if(tw){ const li=tw.closest('.ol-node'); if(li && li.dataset.folder) sideFoldRow(li); return; }
   const menuBtn=e.target.closest('.row-menu');
@@ -8772,6 +8773,129 @@ function createMapInFolder(folderId){
   const folds=sideFolds();
   if(folds.delete(folderId)) sideFoldsSave(folds);
   createMap(folderId);
+}
+// ---- sidebar: drag to move --------------------------------------------------
+// Dragging files a row into a folder, or back to the top level; it never orders
+// anything. The id travels under a custom type so the canvas (which only accepts
+// dropped Files) ignores it, and so a row dragged out of the window does not
+// arrive somewhere else as text.
+const SIDE_DRAG_TYPE='application/x-mindspark-row';
+let _sideDrag=null;          // {kind, id, opened, kept} while a row is in flight
+let _sideDragAt=0;           // when the last drag ended, to swallow the click after it
+let _sideDragHot=null;       // the element currently highlighted as the drop target
+let _sideExpandTimer=0, _sideExpandRow=null;
+function sideDragRow(el){ return el && el.closest ? el.closest('.ol-node') : null; }
+function sideRowKind(li){ return li && li.dataset.folder ? 'folder' : li && li.dataset.map ? 'map' : null; }
+// The folder a row is in right now (null at the top level), from the list the
+// sidebar was drawn from rather than from the DOM.
+function sideRowContainer(kind, id){
+  if(kind==='map') return (_sideEntries.get(id) || {}).folderId || null;
+  const f=_foldersCache.find(x=>x.id===id);
+  return (f && f.parentId) || null;
+}
+// Whether this drop would change anything. Dropping a row where it already is
+// must write nothing: a no-op move is still a save, and in cloud mode a commit.
+function sideCanDropInto(drag, folderId){
+  if(!folderId) return false;
+  if(sideRowContainer(drag.kind, drag.id)===folderId) return false;
+  if(drag.kind==='folder'){
+    if(folderId===drag.id) return false;
+    if(folderMoveError(_foldersCache, drag.id, folderId)) return false;
+  }
+  return true;
+}
+function sideCanDropTop(drag){ return sideRowContainer(drag.kind, drag.id)!==null; }
+function sideClearHighlight(){
+  for(const el of document.querySelectorAll('#mapList .drop-target, #mapList .drop-top')) el.classList.remove('drop-target','drop-top');
+  _sideDragHot=null;
+  clearTimeout(_sideExpandTimer); _sideExpandRow=null;
+}
+function sideDragStart(e){
+  const li=sideDragRow(e.target);
+  const kind=sideRowKind(li);
+  if(!kind || !e.dataTransfer) return;
+  _sideDrag={ kind, id: kind==='folder' ? li.dataset.folder : li.dataset.map, opened:new Set(), kept:null };
+  e.dataTransfer.setData(SIDE_DRAG_TYPE, kind+':'+_sideDrag.id);
+  e.dataTransfer.effectAllowed='move';
+  li.classList.add('dragging');
+}
+function sideDragOver(e){
+  if(!_sideDrag || !e.dataTransfer) return;
+  if(![...(e.dataTransfer.types || [])].includes(SIDE_DRAG_TYPE)) return;   // a file drag, not ours
+  const li=sideDragRow(e.target), liKind=sideRowKind(li);
+  const intoFolder = liKind==='folder' && sideCanDropInto(_sideDrag, li.dataset.folder);
+  // The tail of the list is #sideTree (the tree's own container), so the empty
+  // space under the last row accepts a drop too, not just the ul itself.
+  const tail = liKind ? null : (e.target.closest && e.target.closest('#sideTree'));
+  const toTop = !!tail && sideCanDropTop(_sideDrag);
+  if(!intoFolder && !toTop) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect='move';
+  const hot = intoFolder ? li : tail;
+  if(hot!==_sideDragHot){
+    sideClearHighlight();
+    _sideDragHot=hot;
+    hot.classList.add(intoFolder ? 'drop-target' : 'drop-top');
+  }
+  // A folded folder opens after a short hover so a nested target is reachable.
+  // That unfold is this drag's, not the user's: it is not saved unless the drop
+  // stays in that folder, and dragend puts it back.
+  if(intoFolder && li.classList.contains('collapsed') && _sideExpandRow!==li){
+    clearTimeout(_sideExpandTimer);
+    _sideExpandRow=li;
+    _sideExpandTimer=setTimeout(()=>{
+      if(!_sideDrag || !li.isConnected || !li.classList.contains('collapsed')) return;
+      olSetFolded(li, false);
+      _sideDrag.opened.add(li.dataset.folder);
+    }, 500);
+  }
+}
+function sideDragLeave(e){
+  if(!_sideDrag) return;
+  if(e.relatedTarget && e.currentTarget.contains(e.relatedTarget)) return;
+  sideClearHighlight();
+}
+function sideDrop(e){
+  if(!_sideDrag) return;
+  const drag=_sideDrag, li=sideDragRow(e.target), liKind=sideRowKind(li);
+  if(liKind==='folder'){
+    if(!sideCanDropInto(drag, li.dataset.folder)) return;
+    e.preventDefault();
+    drag.kept=new Set([li.dataset.folder]);      // this unfold outlives the drag
+    if(drag.kind==='map'){
+      // The drop landed in a folded folder, so that unfold is the user's from now
+      // on: remember it the way createMapInFolder() does. A folder move needs no
+      // help here - moveFolderTo() opens the destination itself, in its own write.
+      const folds=sideFolds();
+      if(folds.delete(li.dataset.folder)) sideFoldsSave(folds);
+      moveMapTo(drag.id, li.dataset.folder);
+    } else {
+      moveFolderTo(drag.id, li.dataset.folder);
+    }
+    return;
+  }
+  if(liKind) return;                              // a map row is not a drop target
+  if(!e.target.closest || !e.target.closest('#sideTree')) return;
+  if(!sideCanDropTop(drag)) return;
+  e.preventDefault();
+  if(drag.kind==='map') moveMapTo(drag.id, null);
+  else moveFolderTo(drag.id, null);
+}
+function sideDragEnd(){
+  if(!_sideDrag) return;
+  const drag=_sideDrag;
+  for(const li of document.querySelectorAll('#mapList .ol-node.dragging')) li.classList.remove('dragging');
+  sideClearHighlight();
+  // Folders opened only by hovering close again; the one the drop landed in stays,
+  // and stays folded-in only if the user had it open already.
+  for(const id of drag.opened){
+    if(drag.kept && drag.kept.has(id)) continue;
+    for(const li of document.querySelectorAll('#mapList .ol-node')){
+      if(li.dataset.folder===id){ olSetFolded(li, true); break; }
+    }
+  }
+  _sideDrag=null;
+  _sideDragAt=Date.now();
 }
 // ---- sidebar: folder actions ------------------------------------------------
 function sideMsg(e){ return (e && e.message) || String(e); }
@@ -8994,6 +9118,11 @@ async function refreshList(){
     list.innerHTML='<div id="sideTree"></div><div id="sideShared"></div>';
     list.addEventListener('click', sideClick);
     list.addEventListener('keydown', sideKeydown);
+    list.addEventListener('dragstart', sideDragStart);
+    list.addEventListener('dragover', sideDragOver);
+    list.addEventListener('dragleave', sideDragLeave);
+    list.addEventListener('drop', sideDrop);
+    list.addEventListener('dragend', sideDragEnd);
   }
   const folds=sideFolds();
   const look=folderLookup(_foldersCache);
