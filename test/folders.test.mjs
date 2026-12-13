@@ -160,6 +160,36 @@ describe('_folders.json - one file, one commit', () => {
     assert.deepEqual(rows.map(r => [r.id, r.name, r.parentId]).sort(), [['f1', 'Work 2026', 'f2'], ['f2', 'Later', null]]);
   });
 
+  test('a rename keeps a move another device made, and a move keeps their rename', async () => {
+    const { fetchImpl, state } = gitlabNet({
+      '_folders.json': JSON.stringify([
+        { id: 'f1', name: 'Work', parentId: null, updated: 10 },
+        { id: 'f2', name: 'Later', parentId: null, updated: 10 },
+        { id: 'f3', name: 'Archive', parentId: null, updated: 10 },
+      ]),
+    });
+    const { CloudStore } = loadStore(fetchImpl);
+    await CloudStore.login('glpat-secret', 'gitlab', 'https://gitlab.com');
+    // Another device files f1 under f2 after this tab read the list.
+    state.existing['_folders.json'] = JSON.stringify([
+      { id: 'f1', name: 'Work', parentId: 'f2', updated: 20 },
+      { id: 'f2', name: 'Later', parentId: null, updated: 10 },
+      { id: 'f3', name: 'Archive', parentId: null, updated: 10 },
+    ]);
+    state.last['_folders.json'] = 'C9';
+
+    await CloudStore.saveFolder({ id: 'f1', name: 'Work 2026' });
+    let rows = byId(JSON.parse(state.existing['_folders.json']));
+    assert.deepEqual([rows.f1.name, rows.f1.parentId], ['Work 2026', 'f2'], 'the rename lands and the move stays');
+
+    // And the other way round: they rename f3, this tab moves it.
+    state.existing['_folders.json'] = JSON.stringify(Object.values(rows).map(r => (r.id === 'f3' ? { ...r, name: 'Old stuff', updated: Date.now() + 1000 } : r)));
+    state.last['_folders.json'] = 'C10';
+    await CloudStore.saveFolder({ id: 'f3', parentId: 'f2' });
+    rows = byId(JSON.parse(state.existing['_folders.json']));
+    assert.deepEqual([rows.f3.name, rows.f3.parentId], ['Old stuff', 'f2'], 'the move lands and the rename stays');
+  });
+
   test('a folder cannot be filed inside itself', async () => {
     const { fetchImpl } = gitlabNet();
     const { CloudStore } = loadStore(fetchImpl);
@@ -403,9 +433,9 @@ describe('ServerStore - the same three calls, against the server API', () => {
     await assert.rejects(broken.listFolders(), /500/);
   });
 
-  test('a folder is created or moved with one POST carrying the whole row', async () => {
+  test('a folder is created or moved with one POST, checked against the server\'s list first', async () => {
     const { ServerStore, calls } = harness(c => (c.method === 'GET' ? [200, []] : [201, { ok: true }]));
-    await ServerStore.saveFolder({ id: 'f1', name: 'Work' });
+    await ServerStore.saveFolder({ id: 'f1', name: 'Work', parentId: null });
     assert.deepEqual(calls.map(c => c.method), ['GET', 'POST'], 'the move is checked against the list the server holds first');
     const post = calls.find(c => c.method === 'POST');
     assert.equal(post.url, '/api/folders');
@@ -414,6 +444,17 @@ describe('ServerStore - the same three calls, against the server API', () => {
       { id: 'f1', name: 'Work', parentId: null },
     );
     assert.equal(typeof post.body.updated, 'number', 'the row is sortable without a server clock');
+  });
+
+  test('a rename sends the name alone, so a stale tab cannot move the folder back', async () => {
+    const { ServerStore, calls } = harness(c => (c.method === 'GET' ? [200, []] : [201, { ok: true }]));
+    await ServerStore.saveFolder({ id: 'f1', name: 'Renamed' });
+    assert.deepEqual(calls.map(c => c.method), ['POST'], 'a rename moves nothing, so there is nothing to check first');
+    assert.equal('parentId' in calls[0].body, false, 'the parent is the server\'s to keep');
+
+    calls.length = 0;
+    await ServerStore.saveFolder({ id: 'f1', parentId: 'f2' });
+    assert.equal('name' in calls.at(-1).body, false, 'and a move sends no name');
   });
 
   test('a refused folder write surfaces, and a bad move never reaches the server', async () => {

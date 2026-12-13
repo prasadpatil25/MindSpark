@@ -624,15 +624,27 @@ const server = http.createServer(async (req, res) => {
       const f = await readBody(req);
       if (!isFolderBody(f)) return send(res, 400, { error: 'body must be a JSON object' });
       if (typeof f.id !== 'string' || !folderIdOk(f.id)) return send(res, 400, { error: 'missing or unusable folder id' });
-      const asked = (typeof f.parentId === 'string' && f.parentId) ? f.parentId : null;
-      // Filing a folder inside itself is refused however it is spelled; a parent
-      // that does not exist (deleted on another tab, a stale view) is not an error,
-      // and the folder lands at the top level, which is where it would be drawn.
-      if (asked === f.id) return send(res, 400, { error: 'a folder cannot be filed inside itself' });
-      const parentId = (asked && Q.fGet.get(asked)) ? asked : null;
-      const moveError = folderMoveError(f.id, parentId);
-      if (moveError) return send(res, 400, { error: moveError });
-      const name = (typeof f.name === 'string' && f.name.trim()) ? f.name.trim().slice(0, 200) : 'Folder';
+      // A write names only what it changes: a rename sends `name`, a move sends
+      // `parentId`, and a field left out keeps the stored value. Taking the whole
+      // row instead let a rename from a tab with a stale view undo a move made in
+      // another tab (folderPatched() in public/app.js is the client's half). No
+      // await between this read and the write, so nothing lands in between.
+      const stored = Q.fGet.get(f.id);
+      const has = (k) => Object.prototype.hasOwnProperty.call(f, k);
+      const moving = has('parentId') || !stored;
+      let parentId = stored ? stored.parentId : null;
+      if (moving) {
+        const asked = (typeof f.parentId === 'string' && f.parentId) ? f.parentId : null;
+        // Filing a folder inside itself is refused however it is spelled; a parent
+        // that does not exist (deleted on another tab, a stale view) is not an error,
+        // and the folder lands at the top level, which is where it would be drawn.
+        if (asked === f.id) return send(res, 400, { error: 'a folder cannot be filed inside itself' });
+        parentId = (asked && Q.fGet.get(asked)) ? asked : null;
+        const moveError = folderMoveError(f.id, parentId);
+        if (moveError) return send(res, 400, { error: moveError });
+      }
+      const named = has('name') && typeof f.name === 'string' && f.name.trim();
+      const name = named ? f.name.trim().slice(0, 200) : (stored && !has('name') ? stored.name : 'Folder');
       const updated = Number.isFinite(f.updated) ? Math.round(f.updated) : Date.now();
       upsertFolder({ id: f.id, name, parentId, updated });
       return send(res, 201, { ok: true, id: f.id });
