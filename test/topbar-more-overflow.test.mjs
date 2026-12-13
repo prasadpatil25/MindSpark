@@ -111,8 +111,9 @@ describe('row menus close on a second click of their trigger', () => {
       remove: () => { removed++; },
       addEventListener: () => {},
       querySelectorAll: () => [],
+      setAttribute: () => {},
     };
-    const trigger = { contains: (t) => t === onTrigger };
+    const trigger = { contains: (t) => t === onTrigger, setAttribute: () => {} };
     armRowPop(pop, trigger);
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(typeof listeners.mousedown, 'function', 'the outside handler attaches on the next tick');

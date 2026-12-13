@@ -1177,6 +1177,13 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
   #mapList .folder-row .ol-twist{flex:0 0 14px;width:14px;text-align:center;color:var(--ink-soft);font-size:10px;user-select:none;transition:transform .15s ease}
   #mapList .folder-row .ol-twist.ol-leaf{visibility:hidden}
   #mapList .ol-node.collapsed > .folder-row .ol-twist{transform:rotate(-90deg)}
+  /* The folder icon: open while the folder shows its contents, closed when it is
+     folded or has nothing in it (its twist is then an ol-leaf). Decorative: the
+     row's aria-expanded already says open or closed. */
+  #mapList .folder-row .fold-ic{flex:0 0 auto;font-size:13px;line-height:1;user-select:none}
+  #mapList .folder-row .fold-ic::before{content:'\1F4C2'}
+  #mapList .ol-node.collapsed > .folder-row .fold-ic::before,
+  #mapList .folder-row .ol-twist.ol-leaf + .fold-ic::before{content:'\1F4C1'}
   /* Drag to file a row: the source fades, the folder it would enter is outlined,
      and the empty tail of the tree is outlined as "the top level". */
   #mapList .ol-node.dragging > .map-item{opacity:.45}
@@ -4121,6 +4128,9 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
   .pf-row{display:flex; align-items:center; gap:10px; padding:5px 0; font-size:13px; min-height:28px}
   .pf-label{flex:0 0 150px; color:var(--ink-soft)}
   .pf-value{flex:1; min-width:0; color:var(--ink); overflow-wrap:anywhere; display:flex; flex-wrap:wrap; gap:4px; align-items:center}
+  /* A value that is a link (Account -> Repository) must read as one, the same
+     colour as links in notes and the markdown preview. */
+  a.pf-value{display:inline; flex:0 1 auto; color:var(--link); text-decoration:underline}
   .pf-act{padding:4px 10px; border-radius:6px; border:1px solid var(--line); background:var(--node-bg,#fff); color:var(--ink);
     font-family:inherit; font-size:12px; cursor:pointer; white-space:nowrap}
   .pf-act:hover{background:var(--hover)}
