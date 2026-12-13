@@ -104,7 +104,14 @@ describe('row menus close on a second click of their trigger', () => {
       { _rowPop: null, _rowPopOut: null, document: fakeTarget, window: fakeTarget });
     let removed = 0;
     const inPop = {}, onTrigger = {}, elsewhere = {};
-    const pop = { contains: (t) => t === inPop, remove: () => { removed++; } };
+    // The fake models a real .row-pop: it can contain a target, be removed, and
+    // (since keyboard support landed) carry listeners and query its items.
+    const pop = {
+      contains: (t) => t === inPop,
+      remove: () => { removed++; },
+      addEventListener: () => {},
+      querySelectorAll: () => [],
+    };
     const trigger = { contains: (t) => t === onTrigger };
     armRowPop(pop, trigger);
     await new Promise((r) => setTimeout(r, 0));
