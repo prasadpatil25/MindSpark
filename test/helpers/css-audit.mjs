@@ -416,7 +416,7 @@ export const ROOT_SURFACE = {
   '.donate-back': 'var(--node-bg)',
   '.tpl-cat': 'var(--chrome)', '.tpl-item': 'var(--chrome)',
   '.pf-section': 'var(--node-bg)', '.pf-digest': 'var(--node-bg)',
-  '.pf-label': 'var(--node-bg)', '.pf-value': 'var(--node-bg)',
+  '.pf-label': 'var(--node-bg)', '.pf-value': 'var(--node-bg)', 'a.pf-value': 'var(--node-bg)',
   '.pf-chip-x': 'var(--node-bg)', '.pf-note': 'var(--node-bg)',
   '.vf-close': 'var(--node-bg)', '.vf-skip': 'var(--node-bg)',
   '.vf-clear': 'var(--node-bg)', '.vf-doi-in': 'var(--node-bg)',

@@ -4,6 +4,7 @@
 // (test/outline-keys.test.mjs checks its walk against the plain definition). What
 // is checked here is the sidebar's half: what a row means to it, and that the
 // markup a screen reader gets is the state the view computed.
+import { readFileSync } from 'node:fs';
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadFns, loadConst, extractFunction } from './helpers/load-app-fns.mjs';
@@ -249,6 +250,19 @@ describe('the markup a screen reader gets', () => {
     assert.match(open, /tabindex="-1"/);
     assert.match(sideRowHtml(folder({ expanded: false })), /aria-expanded="false"/);
     assert.match(sideRowHtml(folder({ expanded: false })), /class="ol-node side-folder collapsed"/);
+  });
+
+  test('a folder row carries a folder icon, hidden from a screen reader', () => {
+    assert.match(sideRowHtml(folder()), /<span class="fold-ic" aria-hidden="true"><\/span><span class="nm">Work</);
+    assert.match(sideRowHtml(folder({ hasKids: false })), /class="fold-ic"/, 'an empty folder too: it has no twist to tell it from a map');
+    assert.doesNotMatch(sideRowHtml(map()), /fold-ic/);
+  });
+
+  test('the icon is the closed folder when folded or empty, the open one otherwise', () => {
+    const css = readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
+    const rule = sel => { const m = css.match(new RegExp(sel + "[^{]*\\{content:'([^']+)'\\}")); return m && m[1]; };
+    assert.equal(rule(String.raw`#mapList \.folder-row \.fold-ic::before`), '\\1F4C2', 'open');
+    assert.equal(rule(String.raw`#mapList \.ol-node\.collapsed > \.folder-row \.fold-ic::before,\s*#mapList \.folder-row \.ol-twist\.ol-leaf \+ \.fold-ic::before`), '\\1F4C1', 'closed');
   });
 
   test('a leaf folder has no aria-expanded, which is what "not expandable" means', () => {

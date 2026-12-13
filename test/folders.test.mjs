@@ -512,3 +512,64 @@ describe('signed in, the store holds what the repo holds', () => {
     assert.equal(CloudStore.foldersSha, null);
   });
 });
+
+describe('a _folders.json that cannot be read is never written over', () => {
+  // Nothing else in the repo holds folder names and nesting, so writing over a
+  // damaged copy used to keep only the folder being written.
+  const damaged = '{"id":"f1","name":"Work"';                  // a hand edit gone wrong
+
+  test('the list says it cannot answer, and no folder write goes out', async () => {
+    const { log, fetchImpl, state } = gitlabNet({ '_folders.json': damaged });
+    const { CloudStore } = loadStore(fetchImpl);
+    await CloudStore.login('glpat-secret', 'gitlab', 'https://gitlab.com');
+    await assert.rejects(CloudStore.listFolders(), e => e.unreadable === '_folders.json' && /could not be read/.test(e.message),
+      'not an empty list: every map would be drawn at the top level as if that were the truth');
+    log.length = 0;
+
+    await assert.rejects(CloudStore.saveFolder({ id: 'f2', name: 'New' }), /could not be read/);
+    await assert.rejects(CloudStore.saveFolder({ id: 'f1', name: 'Renamed' }), /could not be read/);
+    assert.equal(commits(log).length, 0, 'nothing is written');
+    assert.equal(state.existing['_folders.json'], damaged, 'the file is as the user left it');
+  });
+
+  test('a folder delete is refused the same way', async () => {
+    const { log, fetchImpl, state } = gitlabNet({ '_folders.json': damaged });
+    const { CloudStore } = loadStore(fetchImpl);
+    await CloudStore.login('glpat-secret', 'gitlab', 'https://gitlab.com');
+    CloudStore.folders = [{ id: 'f1', name: 'Work', parentId: null, updated: 1 }];   // a copy read before the damage
+    log.length = 0;
+    await assert.rejects(CloudStore.removeFolder('f1'), /could not be read/);
+    assert.equal(commits(log).length, 0);
+    assert.equal(state.existing['_folders.json'], damaged);
+  });
+
+  test('once the file reads again, folder writes go through', async () => {
+    const { fetchImpl, state } = gitlabNet({ '_folders.json': damaged });
+    const { CloudStore } = loadStore(fetchImpl);
+    await CloudStore.login('glpat-secret', 'gitlab', 'https://gitlab.com');
+    state.existing['_folders.json'] = JSON.stringify([{ id: 'f1', name: 'Work', parentId: null, updated: 1 }]);
+    state.last['_folders.json'] = 'C5';
+
+    await CloudStore.saveFolder({ id: 'f2', name: 'New' });
+    const rows = byId(JSON.parse(state.existing['_folders.json']));
+    assert.deepEqual(Object.keys(rows).sort(), ['f1', 'f2'], 'the repaired folder is kept, the new one added');
+    assert.deepEqual((await CloudStore.listFolders()).map(f => f.id).sort(), ['f1', 'f2']);
+  });
+
+  test('an unreadable index does not stop maps from saving: the map files rebuild it', async () => {
+    const { fetchImpl } = gitlabNet({ '_index.json': 'not json' });
+    const { CloudStore } = loadStore(fetchImpl);
+    await CloudStore.login('glpat-secret', 'gitlab', 'https://gitlab.com');
+    await CloudStore.save({ id: 'm1', title: 'Mine' });
+    assert.deepEqual((await CloudStore.list()).map(m => m.id), ['m1']);
+  });
+
+  test('signing out forgets which files could not be read', async () => {
+    const { fetchImpl } = gitlabNet({ '_folders.json': damaged });
+    const { CloudStore } = loadStore(fetchImpl);
+    await CloudStore.login('glpat-secret', 'gitlab', 'https://gitlab.com');
+    assert.equal(CloudStore.unreadable.has('_folders.json'), true);
+    CloudStore.logout();
+    assert.equal(CloudStore.unreadable.size, 0, 'the next account starts from its own files');
+  });
+});
