@@ -8505,10 +8505,38 @@ function armRowPop(pop, trigger){
   _rowPopOut=(e)=>{
     if(_rowPop && (!e || e.type!=='mousedown' || !(_rowPop.contains(e.target) || trigger.contains(e.target)))) closeRowMenu();
   };
+  // Keyboard. The items are buttons, but nothing focuses them: a menu opened from
+  // a button leaves focus on the trigger, and Tab would skip the pop (it is
+  // portalled to the end of the body). So the first item takes focus, the arrows
+  // move between items, and Escape closes and hands focus back. The keys are
+  // consumed here: the canvas has its own key handler on window, and arrowing in
+  // a menu must not move the map's selection.
+  const items=()=>[...pop.querySelectorAll('button:not([disabled])')];
+  pop.addEventListener('keydown', ev=>{
+    // A menu opened mid-composition belongs to the input method, not to it.
+    if(isComposingKey(ev)) return;
+    if(ev.key==='Escape'){
+      ev.preventDefault(); ev.stopPropagation();
+      closeRowMenu();
+      if(trigger && typeof trigger.focus==='function') trigger.focus();
+      return;
+    }
+    if(!['ArrowDown','ArrowUp','Home','End'].includes(ev.key)) return;
+    const list=items(); if(!list.length) return;
+    ev.preventDefault(); ev.stopPropagation();
+    const at=list.indexOf(document.activeElement);
+    const to = ev.key==='Home' ? 0
+      : ev.key==='End' ? list.length-1
+      : ev.key==='ArrowDown' ? (at+1)%list.length
+      : (at<0 ? list.length-1 : (at-1+list.length)%list.length);
+    list[to].focus();
+  });
   setTimeout(()=>{
     document.addEventListener('mousedown', _rowPopOut, true);
     window.addEventListener('scroll', closeRowMenu, true);
     window.addEventListener('blur', closeRowMenu);
+    const first=items()[0];
+    if(first) first.focus();
   },0);
 }
 // Shared: position a fixed .row-pop portal below its trigger button,
@@ -8706,6 +8734,45 @@ function sideKeydown(e){
     activate: li => { sideMarkFocus(li); sideActivateRow(li); },
   });
 }
+// ---- sidebar: creation ------------------------------------------------------
+// What the creation menu offers, in order. Both actions are the ones that already
+// exist: createMap() and createFolder(null). Folder creation is left out on a
+// store that has no folders (a host store), so the menu degrades to one item
+// rather than offering something that cannot work.
+function createMenuItems(){
+  const items=[{ action:'map', label:'New mind map' }];
+  if(foldersSupported()) items.push({ action:'folder', label:'New folder' });
+  return items;
+}
+// The sidebar ＋ opens this, not a direct action: one entry with two things to
+// make. It reuses the row menu's pop, so positioning, outside clicks and the
+// keyboard behave the same as every other menu here.
+function openCreateMenu(anchor){
+  if(_rowPop && _rowPop._for==='create'){ closeRowMenu(); return; }
+  if(typeof closeAllMenus==='function') closeAllMenus();
+  closeRowMenu();
+  const pop=document.createElement('div'); pop.className='row-pop create-pop'; pop._for='create';
+  pop.innerHTML=createMenuItems().map(it=>
+    '<button type="button" data-a="'+it.action+'"><span class="rp-ic">'+(it.action==='folder'?'\uD83D\uDCC1':'\uD83D\uDDFA')+'</span>'+escapeHtml(it.label)+'</button>'
+  ).join('');
+  pop.style.visibility='hidden'; pop.style.left='-9999px'; pop.style.top='-9999px';
+  document.body.appendChild(pop);
+  positionRowPop(pop, anchor);
+  pop.querySelector('[data-a="map"]').onclick=ev=>{ ev.stopPropagation(); closeRowMenu(); createMap(); };
+  const folderBtn=pop.querySelector('[data-a="folder"]');
+  if(folderBtn) folderBtn.onclick=ev=>{ ev.stopPropagation(); closeRowMenu(); createFolder(null); };
+  armRowPop(pop, anchor);
+}
+// A new map inside an existing folder. The unfold is persisted the same way
+// moveFolderTo() does it, so the row it lands in is visible after a reload too.
+// No check against the store: createMap() never waits on the network by design,
+// and a folder deleted elsewhere while the menu was open needs none, because the
+// tree already draws a map filed into a tombstone in the nearest live ancestor.
+function createMapInFolder(folderId){
+  const folds=sideFolds();
+  if(folds.delete(folderId)) sideFoldsSave(folds);
+  createMap(folderId);
+}
 // ---- sidebar: folder actions ------------------------------------------------
 function sideMsg(e){ return (e && e.message) || String(e); }
 // A folder change this tab made. The cached folder list is exactly what it just
@@ -8803,7 +8870,8 @@ function openFolderMenu(btn, id){
   if(!entry) return;
   const maps=_sideMapCounts.get(id) || 0;
   const pop=document.createElement('div'); pop.className='row-pop'; pop._for='folder:'+id;
-  pop.innerHTML='<button type="button" data-a="rename"><span class="rp-ic">\u270E</span>Rename</button>'
+  pop.innerHTML='<button type="button" data-a="newmap"><span class="rp-ic">\uD83D\uDDFA</span>New mind map in this folder</button>'
+    +'<button type="button" data-a="rename"><span class="rp-ic">\u270E</span>Rename</button>'
     +'<button type="button" data-a="new"><span class="rp-ic">\uFF0B</span>New subfolder</button>'
     +(moveTargets('folder', id).length ? '<button type="button" data-a="move"><span class="rp-ic">\u21AA</span>Move to\u2026</button>' : '')
     +'<button type="button" data-a="del" class="danger"><span class="rp-ic">\uD83D\uDDD1</span>Delete folder</button>'
@@ -8811,6 +8879,7 @@ function openFolderMenu(btn, id){
   pop.style.visibility='hidden'; pop.style.left='-9999px'; pop.style.top='-9999px';
   document.body.appendChild(pop);
   positionRowPop(pop, btn);
+  pop.querySelector('[data-a="newmap"]').onclick=ev=>{ ev.stopPropagation(); closeRowMenu(); createMapInFolder(id); };
   pop.querySelector('[data-a="rename"]').onclick=ev=>{ ev.stopPropagation(); closeRowMenu(); renameFolder(id); };
   pop.querySelector('[data-a="new"]').onclick=ev=>{ ev.stopPropagation(); closeRowMenu(); createFolder(id); };
   // Move is only in the markup when it has somewhere to go, so wiring it must not
@@ -8936,8 +9005,8 @@ async function refreshList(){
   const activeId=(map && !map._cloudView) ? map.id : null;
   drawSideTree(list.querySelector('#sideTree'),
     sideTreeHtml(sidebarView(folderTree(_foldersCache, idx), id=>folds.has(id), activeId)), activeId);
-  const newFolderBtn=$('#newFolder');
-  if(newFolderBtn) newFolderBtn.hidden=!foldersSupported();
+  // The header ＋ is the only creation entry now, so it is never hidden: a store
+  // without folders just gets a menu with New mind map alone (createMenuItems).
   drawSideShared(list.querySelector('#sideShared'));
 }
 // Shared maps: one list combining maps you've shared OUT (you're the owner) and maps
@@ -9325,30 +9394,38 @@ function showTemplatesMenu(){
     if(!pop.contains(e.target)){ close(); document.removeEventListener('click', cl); }
   }), 0);
 }
-function createMap(){
-  if(!leaveLiveForSwitch()) return;
-  endHistoryPreview(false);
-  exitSharedMode();
+// A blank map. `folderId` is set HERE, before the first save, so a map created
+// inside a folder is filed from the start instead of appearing at the top level
+// and jumping; refreshList() already shows the open map's own folder from memory.
+function newBlankMap(folderId){
   const id=uid(); const rid=uid();
   const rootText='Central Idea';
   const m={id,title:rootText,titleAuto:true,color:PALETTE[Math.floor(Math.random()*PALETTE.length)],rootId:rid,
     nodes:{[rid]:{id:rid,text:rootText,parent:null,x:0,y:0,side:'root',color:'#fff'}}};
+  if(folderId) m.folderId=folderId;
+  return m;
+}
+function createMap(folderId){
+  if(!leaveLiveForSwitch()) return;
+  endHistoryPreview(false);
+  exitSharedMode();
+  const m=newBlankMap(folderId);
   // Show it immediately - never wait on the network to render the UI.
   flushPendingSave();
-  map=m; sel=rid; history=[]; hpos=-1; pushHistory();
+  map=m; sel=map.rootId; history=[]; hpos=-1; pushHistory();
   $('#mapTitle').value=map.title;
   autoLayout();
   if(tabsEnabled){ openMapInTab(map); scheduleSave(); return; }   // tabbed workspace: new map opens as its own tab
   // Default new maps to 100% zoom, centred on the root
   view.k=1;
   const {w:sw,h:sh}=_stageSize();
-  const rn=map.nodes[rid];
+  const rootId=map.rootId, rn=map.nodes[rootId];
   view.x = sw/2 - (rn.x + (rn.w||120)/2);
   view.y = sh/2 - (rn.y + (rn.h||50)/2);
   applyView(); _markStage();
   scheduleSave();          // persist to the database in the background
   refreshList();
-  setTimeout(()=>startEdit(rid),120);
+  setTimeout(()=>startEdit(rootId),120);
 }
 // A map id becomes part of an API URL and of a repository path (maps/<id>.json).
 // uid() makes [a-z0-9] ids, but a cloud repository's file names can be anything
@@ -14416,7 +14493,7 @@ function renderTplList(){
   });
 }
 $('#sideTabMaps').onclick=()=>setSideTab('maps');
-$('#newFolder').onclick=()=>createFolder(null);
+$('#newFolder').onclick=ev=>openCreateMenu(ev.currentTarget);
 $('#sideTabTpls').onclick=()=>setSideTab('tpls');
 // Draggable sidebar width (desktop). Clamped 180–420px, persisted, and the
 // zoom-proof measurement in toggleSidePanel picks up the new width naturally.
