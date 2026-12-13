@@ -9531,7 +9531,9 @@ function newBlankMap(folderId){
   const rootText='Central Idea';
   const m={id,title:rootText,titleAuto:true,color:PALETTE[Math.floor(Math.random()*PALETTE.length)],rootId:rid,
     nodes:{[rid]:{id:rid,text:rootText,parent:null,x:0,y:0,side:'root',color:'#fff'}}};
-  if(folderId) m.folderId=folderId;
+  // Only a folder id is a folder: createMap wired straight to a click handler
+  // gets the event here, and that object must not be saved as the map's folder.
+  if(typeof folderId==='string' && folderId) m.folderId=folderId;
   return m;
 }
 function createMap(folderId){
@@ -14403,8 +14405,8 @@ let toastT;function toast(msg){const t=$('#toast');t.textContent=msg;t.classList
 /* ============================================================
    WIRE UP
    ============================================================ */
-$('#newMap').onclick=createMap;
-$('#emptyNew').onclick=createMap;
+$('#newMap').onclick=()=>createMap();
+$('#emptyNew').onclick=()=>createMap();
 $('#addChild').onclick=()=>{ if(!map)return; addNode(sel||map.rootId,false); };
 // Before printing, fit the whole map into view so nothing is clipped on paper.
 let _rzReframeT=null;

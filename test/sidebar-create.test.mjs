@@ -3,6 +3,7 @@
 // decided here is what the menu offers and what the new map carries.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { loadFns, extractFunction } from './helpers/load-app-fns.mjs';
 
 describe('the creation menu offers what the store can make', () => {
@@ -38,6 +39,18 @@ describe('a map created inside a folder is filed from the start', () => {
 
   test('a map made without a folder carries none', () => {
     assert.equal('folderId' in blank(), false);
+  });
+
+  test('a click event passed in by a handler is not taken for a folder', () => {
+    const event = { type: 'click', isTrusted: true, target: {} };
+    assert.equal('folderId' in blank(event), false);
+    assert.equal('folderId' in blank(''), false);
+  });
+
+  test('no handler hands its event to createMap() as the folder', () => {
+    const src = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /(onclick\s*=|addEventListener\(\s*['"]\w+['"]\s*,)\s*createMap\b/,
+      'wire createMap through ()=>createMap(), or the event becomes its folderId');
   });
 
   test('createMap() takes the folder and never invents a second path', () => {
