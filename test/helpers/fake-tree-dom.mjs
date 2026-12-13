@@ -16,8 +16,9 @@ export class El {
   get classList() {
     return {
       contains: c => this.cls.has(c),
-      add: c => this.cls.add(c),
-      remove: c => this.cls.delete(c),
+      // Several at once, as the real classList takes them.
+      add: (...c) => c.forEach(x => this.cls.add(x)),
+      remove: (...c) => c.forEach(x => this.cls.delete(x)),
       toggle: (c, on) => { if (on === undefined ? !this.cls.has(c) : on) this.cls.add(c); else this.cls.delete(c); },
     };
   }

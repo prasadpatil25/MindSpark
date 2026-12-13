@@ -158,7 +158,7 @@ describe('the sinks escape regardless', () => {
   const sink = (fn, re, what) => test(`${fn}: ${what}`, () => assert.match(extractFunction(fn), re));
   // The sidebar's rows moved into their own renderer when folders made it a tree,
   // so the sink is named where it lives now.
-  sink('sideRowHtml', /background:'\+escapeHtml\(n\.color\)/, 'sidebar dot colour');
+  sink('sideRowHtml', /background:'\+escapeHtml\(safeColor\(n\.color\)/, 'sidebar dot colour');
   sink('sideRowHtml', /data-map="'\+escapeHtml\(n\.id\)/, 'sidebar row id in a data attribute');
   sink('drawSideShared', /escapeHtml\(safeColor\(sm\.color\)/, 'shared row colour');
   sink('positionNodeBar', /\$\{escapeHtml\(n\.marker/, 'marker glyph');

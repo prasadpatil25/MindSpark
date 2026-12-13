@@ -3,11 +3,11 @@
 // aria numbers are checked here rather than by eye.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadFns, extractFunction } from './helpers/load-app-fns.mjs';
+import { loadFns, loadConst, extractFunction } from './helpers/load-app-fns.mjs';
 
 const { sidebarView, folderTree, folderLookup, sideTreeHtml, takeStoredFolder } = loadFns(
-  ['sidebarView', 'folderTree', 'folderLookup', 'mapOrder', 'sideTreeHtml', 'sideRowHtml', 'escapeHtml', 'takeStoredFolder'],
-  { MAX_FOLDER_DEPTH: 10 },
+  ['sidebarView', 'folderTree', 'folderLookup', 'mapOrder', 'sideTreeHtml', 'sideRowHtml', 'escapeHtml', 'safeColor', 'takeStoredFolder'],
+  { MAX_FOLDER_DEPTH: 10, SAFE_COLOR_RE: loadConst('SAFE_COLOR_RE') },
 );
 
 // Pre-order lines, as "id@level" with a folded folder marked: "a@1! / a/b@2 / a:m@2".
@@ -123,5 +123,41 @@ describe('sidebarView - row state', () => {
     const view = sidebarView(tree([folder('a', { name: '' })], [map('m1', 'a', { title: '' })]), none, null);
     assert.equal(view[0].label, 'Folder');
     assert.equal(view[0].children[0].label, 'Untitled');
+  });
+});
+
+describe('the folder list the sidebar draws', () => {
+  // `_foldersCache` lives outside the function, so the harness exposes it.
+  function loader(Store) {
+    return new Function('Store', 'console', `
+      let _foldersCache = [];
+      ${extractFunction('foldersSupported')}
+      ${extractFunction('sideLoadFolders')}
+      return { sideLoadFolders, get cache() { return _foldersCache; } };`)(Store, { warn() {} });
+  }
+
+  test('is read on every refresh, so a folder made in another tab appears', async () => {
+    let rows = [{ id: 'f1' }];
+    let reads = 0;
+    const l = loader({ listFolders: async () => { reads++; return rows; }, saveFolder() {} });
+    await l.sideLoadFolders();
+    rows = [{ id: 'f1' }, { id: 'f2' }];            // another tab, or a new session
+    await l.sideLoadFolders();
+    assert.equal(reads, 2);
+    assert.deepEqual(l.cache.map(f => f.id), ['f1', 'f2']);
+  });
+
+  test('a failed read keeps the last list that worked', async () => {
+    let fail = false;
+    const l = loader({ listFolders: async () => { if (fail) throw new Error('offline'); return [{ id: 'f1' }]; }, saveFolder() {} });
+    await l.sideLoadFolders();
+    fail = true;
+    await l.sideLoadFolders();
+    assert.deepEqual(l.cache.map(f => f.id), ['f1'], 'drawing no folders would draw every map at the top level');
+  });
+
+  test('refreshList reads the folders alongside the maps, not after them', () => {
+    const src = extractFunction('refreshList');
+    assert.ok(src.indexOf('sideLoadFolders()') < src.indexOf('Store.list()'), 'started before the map list is awaited');
   });
 });

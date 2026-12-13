@@ -6,7 +6,7 @@
 // markup a screen reader gets is the state the view computed.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadFns, extractFunction } from './helpers/load-app-fns.mjs';
+import { loadFns, loadConst, extractFunction } from './helpers/load-app-fns.mjs';
 import { El, row, group, keyEvent } from './helpers/fake-tree-dom.mjs';
 
 // a
@@ -236,7 +236,7 @@ describe('a menu item that is only sometimes rendered', () => {
 });
 
 describe('the markup a screen reader gets', () => {
-  const { sideRowHtml } = loadFns(['sideRowHtml', 'escapeHtml'], {});
+  const { sideRowHtml } = loadFns(['sideRowHtml', 'escapeHtml', 'safeColor'], { SAFE_COLOR_RE: loadConst('SAFE_COLOR_RE') });
   const folder = (over = {}) => ({ kind: 'folder', id: 'f1', level: 1, label: 'Work', expanded: true, hasKids: true, children: [], ...over });
   const map = (over = {}) => ({ kind: 'map', id: 'm1', level: 1, label: 'Plan', color: '#e0613a', pinned: false, active: false, children: [], ...over });
 
@@ -272,7 +272,12 @@ describe('the markup a screen reader gets', () => {
     const html = sideRowHtml(map({ label: '<script>x</script>', color: '"><img>' }));
     assert.doesNotMatch(html, /<script>/);
     assert.match(html, /&lt;script&gt;/);
-    assert.match(html, /background:&quot;&gt;&lt;img&gt;/);
+    assert.doesNotMatch(html, /&lt;img|<img/, 'a colour that is not a colour is not written at all');
+    assert.match(html, /background:#e0613a"/, 'the default dot stands in for it');
+    // Escaping keeps a value inside the attribute, not inside the declaration.
+    const css = sideRowHtml(map({ color: 'red;background-image:url(https://x.invalid/t)' }));
+    assert.doesNotMatch(css, /url\(/, 'a second declaration cannot ride in on the colour');
+    assert.match(sideRowHtml(map({ color: '#3a6ea5' })), /background:#3a6ea5"/, 'a real colour still is one');
     assert.match(sideRowHtml(folder({ id: 'a"b' })), /data-folder="a&quot;b"/);
   });
 });

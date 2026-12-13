@@ -8638,15 +8638,15 @@ function sideFoldsSave(set){ try{ localStorage.setItem(SIDE_FOLDS_KEY, JSON.stri
 function foldersSupported(){
   return typeof Store!=='undefined' && !!Store && typeof Store.listFolders==='function' && typeof Store.saveFolder==='function';
 }
-// Folders are read once and re-read after this tab changes one, the same shape as
-// the cloud store's in-memory folder list: a sidebar refresh is not worth a
-// GET /api/folders every time, and cloud mode cannot show another device's folder
-// write on a plain read either. A failed read keeps the last list that worked.
-let _foldersLoaded=false;
-async function sideLoadFolders(force){
-  if(!foldersSupported()){ _foldersCache=[]; _foldersLoaded=true; return; }
-  if(_foldersLoaded && !force) return;
-  try{ _foldersCache=await Store.listFolders(); _foldersLoaded=true; }
+// Folders are read whenever the maps are, alongside them (refreshList). Read
+// once and kept, they went stale while the maps did not: in server mode another
+// tab's new folder never appeared and the maps filed in it were drawn at the top
+// level, and signing in again kept the folders of the session before. The read
+// is cheap where it matters: the cloud store answers from memory, and the server
+// from one small query. A failed read keeps the last list that worked.
+async function sideLoadFolders(){
+  if(!foldersSupported()){ _foldersCache=[]; return; }
+  try{ _foldersCache=await Store.listFolders(); }
   catch(e){ console.warn('Could not read folders; drawing the last known ones:', e && e.message); }
 }
 // One treeitem per row: an ol-node (the focusable element, carrying the aria
@@ -8666,7 +8666,9 @@ function sideRowHtml(n){
   return '<li class="ol-node side-map" role="treeitem" data-map="'+escapeHtml(n.id)+'" aria-level="'+n.level+'"'
     +' aria-selected="'+(n.active?'true':'false')+'" draggable="true" tabindex="-1">'
     +'<div class="ol-row map-item'+(n.active?' active':'')+(n.pinned?' pinned':'')+'">'
-    +'<span class="dot" style="background:'+escapeHtml(n.color)+'"></span>'
+    // A colour is checked as a colour, as the shared rows' is: escaping alone
+    // keeps it inside the attribute but not inside the declaration (`red;...`).
+    +'<span class="dot" style="background:'+escapeHtml(safeColor(n.color)||'#e0613a')+'"></span>'
     +'<span class="nm">'+escapeHtml(n.label)+'</span>'+menu+'</div></li>';
 }
 function sideTreeHtml(view){
@@ -8837,7 +8839,44 @@ function sideCanDropTop(drag){ return sideRowContainer(drag.kind, drag.id)!==nul
 function sideClearHighlight(){
   for(const el of document.querySelectorAll('#mapList .drop-target, #mapList .drop-top')) el.classList.remove('drop-target','drop-top');
   _sideDragHot=null;
-  clearTimeout(_sideExpandTimer); _sideExpandRow=null;
+}
+// Where a drop on `target` would file the dragged row: `{el, folderId}`, with
+// folderId null for the top level, or null when the drop would change nothing or
+// cannot land there. dragover (the outline) and drop (the move) both ask this,
+// so what is outlined is always what a drop does.
+function sideDropTarget(drag, target){
+  const li=sideDragRow(target), liKind=sideRowKind(li);
+  if(liKind==='folder') return sideCanDropInto(drag, li.dataset.folder) ? { el:li, folderId:li.dataset.folder } : null;
+  if(liKind) return null;                          // a map row is not a drop target
+  // The tail of the list is #sideTree (the tree's own container), so the empty
+  // space under the last row accepts a drop too, not just the ul itself.
+  const tail=target && target.closest ? target.closest('#sideTree') : null;
+  return tail && sideCanDropTop(drag) ? { el:tail, folderId:null } : null;
+}
+// A folded folder opens after a short hover so a nested target is reachable,
+// whether or not the folder itself takes this drop: the folder a row is already
+// in refuses it, and a sibling inside it is still a target. The timer belongs to
+// the row under the pointer, not to the outline, so a refused row cannot keep
+// restarting it, and leaving the row cancels it. That unfold is this drag's, not
+// the user's: dragend folds it back unless the drop landed in it.
+function sideHoverExpand(li){
+  const folded=(li && li.dataset.folder && li.classList.contains('collapsed')) ? li : null;
+  if(folded===_sideExpandRow) return;
+  clearTimeout(_sideExpandTimer);
+  _sideExpandRow=folded;
+  if(!folded) return;
+  _sideExpandTimer=setTimeout(()=>{
+    _sideExpandRow=null;
+    if(!_sideDrag || !folded.isConnected || !folded.classList.contains('collapsed')) return;
+    olSetFolded(folded, false);
+    _sideDrag.opened.add(folded.dataset.folder);
+  }, 500);
+}
+// The folder ids from `li` up to the top of the tree, `li`'s own first.
+function sideFolderPath(li){
+  const out=[];
+  for(let n=li; n; n=n.parentElement ? sideDragRow(n.parentElement) : null) if(n.dataset.folder) out.push(n.dataset.folder);
+  return out;
 }
 function sideDragStart(e){
   const li=sideDragRow(e.target);
@@ -8851,72 +8890,54 @@ function sideDragStart(e){
 function sideDragOver(e){
   if(!_sideDrag || !e.dataTransfer) return;
   if(![...(e.dataTransfer.types || [])].includes(SIDE_DRAG_TYPE)) return;   // a file drag, not ours
-  const li=sideDragRow(e.target), liKind=sideRowKind(li);
-  const intoFolder = liKind==='folder' && sideCanDropInto(_sideDrag, li.dataset.folder);
-  // The tail of the list is #sideTree (the tree's own container), so the empty
-  // space under the last row accepts a drop too, not just the ul itself.
-  const tail = liKind ? null : (e.target.closest && e.target.closest('#sideTree'));
-  const toTop = !!tail && sideCanDropTop(_sideDrag);
-  if(!intoFolder && !toTop) return;
+  sideHoverExpand(sideDragRow(e.target));
+  const t=sideDropTarget(_sideDrag, e.target);
+  // Over a row that refuses the drop, the outline of the last one that took it
+  // goes too: left in place, it said a drop here would land there.
+  if(!t){ if(_sideDragHot) sideClearHighlight(); return; }
   e.preventDefault();
   e.dataTransfer.dropEffect='move';
-  const hot = intoFolder ? li : tail;
-  if(hot!==_sideDragHot){
+  if(t.el!==_sideDragHot){
     sideClearHighlight();
-    _sideDragHot=hot;
-    hot.classList.add(intoFolder ? 'drop-target' : 'drop-top');
-  }
-  // A folded folder opens after a short hover so a nested target is reachable.
-  // That unfold is this drag's, not the user's: it is not saved unless the drop
-  // stays in that folder, and dragend puts it back.
-  if(intoFolder && li.classList.contains('collapsed') && _sideExpandRow!==li){
-    clearTimeout(_sideExpandTimer);
-    _sideExpandRow=li;
-    _sideExpandTimer=setTimeout(()=>{
-      if(!_sideDrag || !li.isConnected || !li.classList.contains('collapsed')) return;
-      olSetFolded(li, false);
-      _sideDrag.opened.add(li.dataset.folder);
-    }, 500);
+    _sideDragHot=t.el;
+    t.el.classList.add(t.folderId ? 'drop-target' : 'drop-top');
   }
 }
 function sideDragLeave(e){
   if(!_sideDrag) return;
   if(e.relatedTarget && e.currentTarget.contains(e.relatedTarget)) return;
   sideClearHighlight();
+  sideHoverExpand(null);
 }
 function sideDrop(e){
   if(!_sideDrag) return;
-  const drag=_sideDrag, li=sideDragRow(e.target), liKind=sideRowKind(li);
-  if(liKind==='folder'){
-    if(!sideCanDropInto(drag, li.dataset.folder)) return;
-    e.preventDefault();
-    drag.kept=new Set([li.dataset.folder]);      // this unfold outlives the drag
-    if(drag.kind==='map'){
-      // The drop landed in a folded folder, so that unfold is the user's from now
-      // on: remember it the way createMapInFolder() does. A folder move needs no
-      // help here - moveFolderTo() opens the destination itself, in its own write.
-      const folds=sideFolds();
-      if(folds.delete(li.dataset.folder)) sideFoldsSave(folds);
-      moveMapTo(drag.id, li.dataset.folder);
-    } else {
-      moveFolderTo(drag.id, li.dataset.folder);
-    }
-    return;
-  }
-  if(liKind) return;                              // a map row is not a drop target
-  if(!e.target.closest || !e.target.closest('#sideTree')) return;
-  if(!sideCanDropTop(drag)) return;
+  const drag=_sideDrag, t=sideDropTarget(drag, e.target);
+  if(!t) return;
   e.preventDefault();
-  if(drag.kind==='map') moveMapTo(drag.id, null);
-  else moveFolderTo(drag.id, null);
+  if(t.folderId){
+    // The folder the drop landed in stays open, and so does every folder above
+    // it: a parent opened by hovering on the way down used to fold again at
+    // dragend and hide the row just moved. Those unfolds are the user's from now
+    // on, so they are remembered as well (moveFolderTo() also opens the
+    // destination itself; for a map this is the only place that does).
+    const path=sideFolderPath(t.el);
+    drag.kept=new Set(path);
+    const folds=sideFolds();
+    let changed=false;
+    for(const id of path) if(folds.delete(id)) changed=true;
+    if(changed) sideFoldsSave(folds);
+  }
+  if(drag.kind==='map') moveMapTo(drag.id, t.folderId);
+  else moveFolderTo(drag.id, t.folderId);
 }
 function sideDragEnd(){
   if(!_sideDrag) return;
   const drag=_sideDrag;
   for(const li of document.querySelectorAll('#mapList .ol-node.dragging')) li.classList.remove('dragging');
   sideClearHighlight();
-  // Folders opened only by hovering close again; the one the drop landed in stays,
-  // and stays folded-in only if the user had it open already.
+  sideHoverExpand(null);
+  // Folders opened only by hovering close again. The one the drop landed in, and
+  // the folders above it, stay open (sideDrop() put them in `kept`).
   for(const id of drag.opened){
     if(drag.kept && drag.kept.has(id)) continue;
     for(const li of document.querySelectorAll('#mapList .ol-node')){
@@ -8928,11 +8949,10 @@ function sideDragEnd(){
 }
 // ---- sidebar: folder actions ------------------------------------------------
 function sideMsg(e){ return (e && e.message) || String(e); }
-// A folder change this tab made. The cached folder list is exactly what it just
-// changed, so it is re-read before the sidebar is drawn again.
+// A folder change this tab made: draw the tree again (refreshList() reads the
+// folders as well as the maps).
 async function refreshSideTree(){
-  await sideLoadFolders(true);
-  refreshList();
+  await refreshList();
 }
 async function createFolder(parentId){
   if(!foldersSupported()) return;
@@ -9135,6 +9155,8 @@ async function deleteFolderEverywhere(id, opts={}){
 
 async function refreshList(){
   let idx=[];
+  // The folders are read alongside the maps, not after them: one wait, not two.
+  const folders=sideLoadFolders();
   try{ idx=await Store.list(); }catch(e){ idx=[]; }
   // Merge the current in-memory map so title edits / new maps appear immediately
   // (don't wait for the debounced save to hit the database). Shared maps (_cloudView)
@@ -9148,7 +9170,7 @@ async function refreshList(){
   // Pinned maps first, then most-recently-updated.
   idx.sort(mapOrder);
   _sideEntries=new Map((idx||[]).map(m=>[m.id, m]));
-  await sideLoadFolders(false);
+  await folders;
   const list=$('#mapList'); if(!list) return;
   if(!list.querySelector('#sideTree')){
     list.innerHTML='<div id="sideTree"></div><div id="sideShared"></div>';
