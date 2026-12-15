@@ -4695,6 +4695,13 @@ body.cloud-edit .app{ padding-top:var(--shared-banner-h, 44px); }
 .user-pill.shared-pill{ background:var(--accent); color:var(--accent-fg, #fff); border-color:transparent; font-weight:600; padding:3px 12px; }
 .user-pill.shared-pill img, .user-pill.shared-pill button{ display:none !important; }
 .user-pill.shared-pill span{ display:inline-block !important; padding:0; }
+/* Only for a visitor with no account, next to what they are looking at. */
+.user-pill .shared-signin{ display:none; }
+.user-pill.shared-pill.signed-out .shared-signin{ display:inline-block !important; color:inherit; font-size:inherit; font-weight:600; text-decoration:underline; text-underline-offset:2px; padding:0 4px; }
+.user-pill.shared-pill.signed-out .shared-signin:hover{ background:transparent; text-decoration-thickness:2px; }
+.login-card .login-back{ display:block; margin:0 0 14px; padding:4px 0; background:none; border:0; color:var(--accent-text); font:inherit; font-size:13.5px; font-weight:600; cursor:pointer; }
+.login-card .login-back[hidden]{ display:none; }
+.login-card .login-back:hover{ text-decoration:underline; }
 /* Pill-mode has no banner, so reclaim the space the banner used to reserve. */
 body.no-banner.cloud-edit .app{ padding-top:0; }
 body.no-banner.shared-view .stage{ top:0; }

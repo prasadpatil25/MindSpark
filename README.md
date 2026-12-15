@@ -71,7 +71,7 @@ Every map *is* a Markdown outline - not a one-way export bolted on afterward. To
 **Collaboration** ☁ *(needs the cloud worker - see [below](#cloud--collaboration-deployment))*
 
 - **Sign in with GitHub** - one-click OAuth (the static build also supports a personal-access-token login with no worker)
-- **Cloud share (editable)** - publish a map to a shared `#shared=` room and copy an edit link collaborators can open and save to
+- **Cloud share (editable)** - publish a map to a shared `#shared=` room and copy an edit link collaborators can open and save to, without an account unless the map's link access asks for one
 - **Real-time collaboration** - multiple people editing the same shared map, with automatic merge
 - **Identity-based access control** - add named collaborators with **editor / viewer** roles, set per-link access (**view / edit**, optionally **sign-in required**), and **revoke** access at any time
 - **Shared-maps sidebar** - one place for maps *shared by you* and *shared with you*, with relationship badges
@@ -281,9 +281,9 @@ A backend that wants to be discovered implements the worker's client contract:
 |---|---|
 | `GET /healthz` | `{"mode":"collab"}` |
 | `POST /api/session` | Body `{token, forge, instance}`: the user's forge token, the forge id (`github`, `gitea`, `gitlab`) and, for a self-hosted forge, its origin. Verify the token against **that** forge and answer `{token, exp, id, login}` - a signed identity the client then sends as `Authorization: Bearer` - or `501` to run without identities (sharing still works by capability link; *Manage access* stays hidden). |
-| `GET` / `PUT` / `PATCH /api/collab/<room>` | Shared-map snapshot: read, publish, merge. `X-Edit-Token` carries a capability link's token. |
+| `GET` / `PUT` / `PATCH /api/collab/<room>` | Shared-map snapshot: read, publish, merge. `X-Edit-Token` carries a capability link's token. A first `PUT` with `X-Room-Socket: off` makes a room that refuses the WebSocket below. |
 | `GET` / `POST /api/collab/<room>/acl`, `DELETE …/acl/<id>`, `POST …/link` | Access list, add or remove a collaborator, link mode. Owner-only, by identity. A collaborator's `userId` is looked up by the client on the signed-in forge and carries the same namespace the backend gave the caller's own `id`. |
-| `/api/collab/<room>` (WebSocket upgrade) | Live-session relay, same messages as `worker/collab-do.js`. The identity rides on the URL as `?token=<jwt>` (a browser socket cannot set headers); a room with an access list is gated like its HTTP API - `read` to join, `write` per snapshot or op, re-read so a revoke lands mid-session. A room without one stays open. |
+| `/api/collab/<room>` (WebSocket upgrade) | Live-session relay, same messages as `worker/collab-do.js`. The identity rides on the URL as `?token=<jwt>` (a browser socket cannot set headers); a room with an access list is gated like its HTTP API - `read` to join, `write` per snapshot or op, re-read so a revoke lands mid-session. A room without one stays open, unless it was made with `X-Room-Socket: off`. |
 
 [`worker/collab-http.js`](worker/collab-http.js) and [`worker/auth-core.js`](worker/auth-core.js) are the reference for the HTTP surface and the authorization rules; both are pure modules a backend can run unmodified. **Maps never touch the backend.** They are read and written by the browser against the user's own forge with the user's own token, which the backend never receives; it holds room state only - snapshots of *shared* maps, access lists, presence.
 
