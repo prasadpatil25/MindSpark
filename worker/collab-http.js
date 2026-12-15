@@ -130,6 +130,10 @@ export async function handleCollabHttp(storage, env, request){
     if(!m || typeof m !== 'object') return { status: 400, body: { error: 'map object required' } };
     const { d, ident, acl, editToken } = await authz(storage, env, request, 'write', true);   // PUT may claim ownership
     if(!d.ok) return { status: d.status, body: { error: d.status === 401 ? 'sign in required' : 'no edit access' } };
+    // A room can ask, when it is first written, to have no live-session socket: an
+    // open socket lets anyone who knows the room id (a view link has it) overwrite
+    // the map. Only the first write may ask, so it cannot close an existing room.
+    if(!acl && !editToken && request.headers.get('X-Room-Socket') === 'off') await storage.put('noSocket', true);
     const aclAfter = await applyClaims(storage, d, ident, acl, editToken, request);
     await recordVisitor(storage, ident, aclAfter || acl);
     await storage.put('snapshot', m);
@@ -169,6 +173,7 @@ export async function socketIdentity(env, request){
 // takes effect mid-session, and a socket never claims ownership - that stays
 // with the first authed PUT.
 export async function socketAllowed(storage, identity, need){
+  if(await storage.get('noSocket')) return false;      // made for the HTTP API only (X-Room-Socket: off)
   const acl = await storage.get('acl');
   if(!acl) return true;
   const editToken = await storage.get('editToken');

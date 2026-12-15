@@ -9079,7 +9079,7 @@ async function refreshSideTree(){
   await refreshList();
 }
 async function createFolder(parentId){
-  if(!foldersSupported()) return;
+  if(!foldersSupported() || needSignIn()) return;
   const name=(prompt(parentId?'New subfolder name':'New folder name','New folder')||'').trim();
   if(!name) return;
   try{ await Store.saveFolder({ id:uid(), name, parentId:parentId || null }); }
@@ -9533,6 +9533,7 @@ function showNotesEditor(nodeId){
    ============================================================ */
 async function createMapFromTemplate(templateId){
   if(!leaveLiveForSwitch()) return;
+  if(needSignIn()) return;
   // Same hand-off as createMap(): without the flush, the new map's first save
   // cancelled the outgoing map's pending one, and its last edit was lost.
   endHistoryPreview(false);
@@ -9587,6 +9588,7 @@ async function createMapFromTemplate(templateId){
 
 // ===== Map duplication =====
 async function duplicateMap(id){
+  if(needSignIn()) return;
   let src = (map && map.id===id) ? map : null;
   if(!src){ try{ src = await Store.get(id); }catch(e){} }
   if(!src){ toast('Could not duplicate'); return; }
@@ -9748,6 +9750,7 @@ function newBlankMap(folderId){
 }
 function createMap(folderId){
   if(!leaveLiveForSwitch()) return;
+  if(needSignIn()) return;
   endHistoryPreview(false);
   exitSharedMode();
   const m=newBlankMap(folderId);
@@ -11305,6 +11308,7 @@ function parseFreemind(text, filename){
 }
 
 function importFile(){
+  if(needSignIn()) return;
   const inp=document.createElement('input');
   inp.type='file';
   inp.accept='.json,.opml,.xml,.md,.markdown,.txt,.gmind,.mind,.mm';
@@ -19221,6 +19225,9 @@ function showSharedPill(editable){
   const pill=$('#userPill'); if(!pill) return;
   pill.style.display='flex';
   pill.classList.add('shared-pill');
+  // Someone with more access than the link gives (a named editor, say) gets it by signing in.
+  pill.classList.toggle('signed-out', signedOut());
+  const si=$('#sharedSignIn'); if(si) si.onclick=askSignIn;
   const nm=$('#userName'); if(nm) nm.textContent = editable ? 'Shared map' : 'Shared \u00b7 read-only';
   pill.title = editable
     ? 'Editing a shared map - changes are visible to everyone with access'
@@ -19228,7 +19235,7 @@ function showSharedPill(editable){
 }
 function showUserPill(){
   const pill=$('#userPill'); if(!pill) return;
-  pill.classList.remove('shared-pill'); pill.title='';
+  pill.classList.remove('shared-pill','signed-out'); pill.title='';
   pill.style.display='flex';
   // Avatar with an initials fallback. GitHub's avatar host is allowlisted, but a
   // self-hosted Gitea/Forgejo serves avatars from the user's own origin, which
@@ -19351,9 +19358,28 @@ async function ensureCollabIdentity(timeoutMs=4000){
 }
 
 // Shared success path for BOTH login methods (PAT and OAuth).
-// A cloud-backed #shared= link opened while signed out is parked here, then opened
-// in-place once sign-in completes (Overleaf-style: shared links require an account).
+// A #shared= link whose room asks for an account, or a shared map the visitor
+// chose to sign in from, is parked here and opened in-place once sign-in completes.
 let _pendingSharedLink = null;
+// A shared map opens without an account when its room allows that. Everything
+// that needs a place to keep maps still does: with nobody signed in, a new map
+// would be edited and then never saved.
+function signedOut(){ return MODE==='cloud' && !CloudStore.user; }
+// Sign in from where the visitor is. The page stays (sign-in is a popup or a
+// token), so the map is still there if they change their mind.
+function askSignIn(){
+  flushCloudSave(true);
+  const id=map && map._cloudView;
+  if(id) _pendingSharedLink={ id, token: map._cloudEdit ? map._cloudEdit.token : null };
+  showLoginOverlay({ back: !!map });
+}
+// For the actions that need an account: true when the visitor was sent to
+// sign-in instead, and the caller must stop.
+function needSignIn(){
+  if(!signedOut()) return false;
+  askSignIn();
+  return true;
+}
 // The repository field of a pane, or the deployment default when it is empty.
 // Read at sign-in time by BOTH paths (token and OAuth), so the two can never
 // disagree about where the first save goes.
@@ -19602,6 +19628,11 @@ function showLoginOverlay(opts){
     else if(opts && opts.expired){ note.textContent='Your session expired. Sign in again to keep working - your maps are safe in your repository.'; note.style.display='block'; }
     else if(opts && opts.unreachable){ note.textContent='Couldn’t reach '+forgeName()+' just now, so your saved sign-in was kept. Check your connection and reload - or sign in again below.'; note.style.display='block'; }
     else { note.style.display='none'; }
+  }
+  const back=$('#loginBack');
+  if(back){
+    back.hidden = !(opts && opts.back);
+    back.onclick = ()=>{ _pendingSharedLink=null; ov.style.display='none'; };
   }
   const sign=$('#ghSignIn'), pat=$('#ghPat'), err=$('#ghError');
   // OAuth button: only shown when an OAuth App + Worker are configured, and only
@@ -20798,7 +20829,8 @@ async function openSharedInPlace(id, token){
   return true;
 }
 // On boot: a direct #shared=<id> link opened by someone NOT signed in (external
-// recipient) - standalone read-only / edit view, no account needed.
+// recipient) - standalone read-only / edit view, no account needed. False when the
+// room does not let them in, and the caller asks for a sign-in.
 async function tryEnterSharedMap(){
   const mt=(location.hash||'').match(/^#shared=([^:]+)(?::(.+))?$/);
   if(!mt) return false;
@@ -20807,7 +20839,6 @@ async function tryEnterSharedMap(){
   const data=await _fetchSharedMap(id);
   if(!data) return false;
   _applySharedMap(id, token, data);
-  window.addEventListener('load', ()=>{ autoLayout(); fit(); if(token) map._cloudBase=_cloneObj(_shareePayload(map)); }, { once:true });
   return true;
 }
 
@@ -21107,13 +21138,15 @@ else loadQotd();
   if(await tryEnterSharedView()) return;
   // A #shared= link: if you're signed in, boot your app first (so "Your maps" + the
   // "Shared with me" library are loaded) and open the shared map IN-PLACE. If you're
-  // an external recipient (not signed in), fall back to the standalone shared view.
+  // not signed in, the room decides: the standalone shared view when anyone with the
+  // link may open it, sign-in first when it asks for an account.
   const _sh=(location.hash||'').match(/^#shared=([^:]+)(?::(.+))?$/);
   const _openSharedAfterBoot=async()=>{ if(_sh) await openSharedInPlace(decodeURIComponent(_sh[1]), _sh[2]?decodeURIComponent(_sh[2]):null); };
   const {mode, loggedIn} = await initStore();
   if(mode==='cloud'){
     if(loggedIn){ showUserPill(); await ensureCollabIdentity(); await proceedBoot(); await _openSharedAfterBoot(); }
-    else if(_sh){ _pendingSharedLink={ id:decodeURIComponent(_sh[1]), token:_sh[2]?decodeURIComponent(_sh[2]):null }; showLoginOverlay({ shared:true }); }   // shared link -> require sign-in first
+    else if(_sh && await tryEnterSharedMap()){ /* open: nothing more to do */ }
+    else if(_sh){ _pendingSharedLink={ id:decodeURIComponent(_sh[1]), token:_sh[2]?decodeURIComponent(_sh[2]):null }; showLoginOverlay({ shared:true }); }
     else { showLoginOverlay(CloudStore.sessionExpired ? {expired:true} : (CloudStore.lastInitError ? {unreachable:true} : undefined)); }
   } else {
     await proceedBoot(); await _openSharedAfterBoot();   // server / local mode
