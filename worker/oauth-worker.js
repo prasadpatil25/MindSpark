@@ -84,11 +84,11 @@ export default {
       const state = (url.searchParams.get('state') || '').replace(/[^A-Za-z0-9_-]/g, '');
       if (!code) return html(resultPage('', state, 'missing_code', (env.ALLOWED_ORIGIN || '').replace(/\/+$/, '')));
 
-      // Where the token may be delivered. If ALLOWED_ORIGIN is set (recommended),
-      // the token is postMessage'd ONLY to that origin - otherwise a malicious
-      // site that opens the authorize URL itself could receive a previously-
-      // authorized user's token via its own opener window.
+      // Where the token may be delivered. Require ALLOWED_ORIGIN when sending a
+      // token so a malicious site opening the authorize URL cannot steal a
+      // previously-authorized user's token via wildcard postMessage('*').
       const allowed = (env.ALLOWED_ORIGIN || '').replace(/\/+$/, '');
+      if (!allowed) return html(resultPage('', state, 'missing_allowed_origin', ''));
       let token = '', error = '';
       try {
         const resp = await fetch('https://github.com/login/oauth/access_token', {

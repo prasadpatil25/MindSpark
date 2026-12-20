@@ -37,7 +37,7 @@ function isSafeKey(k){ return typeof k === 'string' && !UNSAFE_KEYS.has(k); }
 function applyOps(snap, ops){
   if(!snap.nodes || typeof snap.nodes !== 'object' || Array.isArray(snap.nodes)) snap.nodes = {};
   for(const op of (ops || [])){
-    if(op && op.t === 'node' && op.id && isSafeKey(op.id)) snap.nodes[op.id] = op.n;
+    if(op && op.t === 'node' && op.id && isSafeKey(op.id) && op.n && typeof op.n === 'object' && !Array.isArray(op.n)) snap.nodes[op.id] = op.n;
     else if(op && op.t === 'del' && op.id && isSafeKey(op.id)) delete snap.nodes[op.id];
     // `nodes` is only ever changed node by node: a meta op replacing it with a
     // string made every later node op throw, and the room answered 500 for good.
@@ -100,7 +100,9 @@ export async function handleCollabHttp(storage, env, request){
       return { status: 200, body: { ok: true, members: cur.members } };
     }
     if(sub.startsWith('acl/') && method === 'DELETE'){
-      const uid = decodeURIComponent(sub.slice('acl/'.length));
+      let uid = '';
+      try{ uid = decodeURIComponent(sub.slice('acl/'.length)); }
+      catch{ return { status: 400, body: { error: 'bad userId' } }; }
       if(cur.members && cur.members[uid]){ delete cur.members[uid]; await storage.put('acl', cur); }
       return { status: 200, body: { ok: true, members: cur.members || {} } };
     }
@@ -146,6 +148,13 @@ export async function handleCollabHttp(storage, env, request){
     await applyClaims(storage, d, ident, acl, editToken, request);
     await recordVisitor(storage, ident, acl);
     let body; try{ body = await request.json(); }catch(e){ return { status: 400, body: { error: 'bad json' } }; }
+    const ifMatch = request.headers.get('If-Match');
+    const headerRev = ifMatch && /^\s*(?:W\/)?"?(\d+)"?\s*$/.exec(ifMatch);
+    const baseRev = headerRev ? Number(headerRev[1]) : (Number.isInteger(body && body.baseRev) ? body.baseRev : null);
+    const curRev = (await storage.get('snapRev')) | 0;
+    if(baseRev !== null && baseRev !== curRev){
+      return { status: 409, body: { error: 'conflict', rev: curRev }, headers: revHeader(curRev) };
+    }
     const ops = Array.isArray(body && body.ops) ? body.ops : [];
     let snap = await storage.get('snapshot') || { nodes: {} };
     snap = applyOps(snap, ops);
@@ -195,13 +204,14 @@ export function isRelayedPeerMessage(m){ return !!m && typeof m === 'object' && 
 // snapshot's parts under their own keys and replays them to a joiner, and
 // relays an op's parts like the op itself.
 export const MAX_SNAPSHOT_PARTS = 64;
+export const MAX_PART_CHARS = 2 * 1024 * 1024;
 const PART_ID_RE = /^[\w-]{1,40}$/;
 export function isValidPart(m){
   return !!m && typeof m === 'object' && m.t === 'part' && (m.k === 'op' || m.k === 'snapshot')
     && typeof m.id === 'string' && PART_ID_RE.test(m.id)
     && Number.isInteger(m.n) && m.n >= 1 && m.n <= MAX_SNAPSHOT_PARTS
     && Number.isInteger(m.i) && m.i >= 0 && m.i < m.n
-    && typeof m.d === 'string';
+    && typeof m.d === 'string' && m.d.length <= MAX_PART_CHARS;
 }
 const partKey = (id, i) => 'snapPart:' + id + ':' + i;
 const uploadKey = sender => 'snapUp:' + sender;
