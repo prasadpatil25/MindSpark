@@ -48,40 +48,48 @@ function runBoot(width, height, saved = null) {
 }
 
 describe('UI scale range and options', () => {
-  test('auto scale rises from 80% to 125% and clamps at both ends', () => {
+  test('auto scale rises from 80% to 100% and clamps at both ends', () => {
     assert.deepEqual(RANGE, {
       minW: 1265, maxW: 2545, minH: 570, maxH: 1305,
-      minS: 0.8, maxS: 1.25,
+      minS: 0.8, maxS: 1.0,
     });
     const { autoScaleForViewport } = loadScale(null);
     assert.ok(Math.abs(autoScaleForViewport(1265, 570) - 0.8) < 1e-12);
-    assert.ok(Math.abs(autoScaleForViewport(2545, 1305) - 1.25) < 1e-12);
-    assert.ok(Math.abs(autoScaleForViewport(1905, 937.5) - 1.025) < 1e-12,
-      'midpoint is 80% + 0.5 * 45% = 102.5%');
+    assert.ok(Math.abs(autoScaleForViewport(2545, 1305) - 1) < 1e-12);
+    assert.ok(Math.abs(autoScaleForViewport(1905, 937.5) - 0.9) < 1e-12,
+      'midpoint is 80% + 0.5 * 20% = 90%');
     assert.equal(autoScaleForViewport(1000, 400), 0.8);
-    assert.equal(autoScaleForViewport(4000, 2000), 1.25);
+    assert.equal(autoScaleForViewport(4000, 2000), 1, 'Auto never enlarges: above 100% is a choice');
     assert.equal(autoScaleForViewport(2545, 570), 0.8, 'the constrained axis decides');
     assert.equal(autoScaleForViewport(1265, 1305), 0.8, 'the constrained axis decides');
   });
 
-  test('saved explicit scales include 150% and 200% and auto gold', () => {
+  test('saved explicit scales include 150% and 200% and auto stays at 100% or below', () => {
     assert.equal(loadScale('1.5').getUiScale(), 1.5);
     assert.equal(loadScale('2').getUiScale(), 2);
     assert.equal(loadScale('1.5').isUiScaleAuto(), false);
     assert.equal(loadScale('2').isUiScaleAuto(), false);
     assert.equal(loadScale(null).isUiScaleAuto(), true);
-    assert.equal(loadScale(null, 2545, 1305).getUiScale(), 1.25);
+    assert.equal(loadScale(null, 2545, 1305).getUiScale(), 1);
     assert.equal(loadScale('bogus').isUiScaleAuto(), true, 'an invalid stored value falls back to auto');
   });
 
-  test('the theme panel renders Auto plus the 80-200 options in a grid', () => {
+  test('the theme panel renders Auto plus the 80-200 options in one row', () => {
     const m = APP.match(/<div class="tp-scale">[\s\S]*?<\/div>/);
     assert.ok(m, 'the display-size control markup is present');
     assert.ok(m[0].includes('data-scale="auto"'));
     assert.match(APP, /\[80,90,100,110,125,150,200\]\.map\(p=>/);
     assert.ok(m[0].includes('data-scale="${p}"'));
     assert.ok(m[0].includes('${p}%'));
-    assert.match(CSS, /\.theme-panel \.tp-scale\{\s*display:grid;\s*grid-template-columns:repeat\(4, minmax\(0, 1fr\)\);\s*gap:6px;\s*\}/);
+    assert.match(CSS, /\.theme-panel \.tp-scale\{\s*display:flex;\s*flex-wrap:wrap;/);
+  });
+
+  test('the Auto button names the size Auto comes to', () => {
+    const { autoScaleLabel } = loadFns(['autoScaleForViewport', 'autoScaleLabel'], {
+      UI_SCALE_RANGE: RANGE, window: { innerWidth: 2552, innerHeight: 1260 },
+    });
+    assert.equal(autoScaleLabel(), 'Auto (99%)');
+    assert.ok(APP.includes('data-scale="auto">${autoScaleLabel()}</button>'));
   });
 
   test('boot.js paints the same scale as app.js before first paint', () => {
@@ -92,9 +100,8 @@ describe('UI scale range and options', () => {
         `boot and app disagree at ${w}x${h}`);
     }
     assert.equal(runBoot(1265, 570).scale, 0.8);
-    assert.equal(runBoot(2545, 1305).scale, 1.25);
-    assert.equal(runBoot(2545, 1305).zoom, '1.25');
-    assert.equal(runBoot(2545, 1305).props['--ui-zoom'], '1.25');
+    assert.equal(runBoot(2545, 1305).scale, 1);
+    assert.equal(runBoot(2545, 1305).zoom, '', '100% does not set a zoom style');
     assert.equal(runBoot(1265, 570).zoom, '0.8');
   });
 

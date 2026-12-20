@@ -5,7 +5,7 @@
 //
 // Apply the interface scale before paint (no flash). Saved choice wins;
 // otherwise pick a default by viewport size using continuous interpolation
-// from 80% (≤1265×570) to 125% (≥2545×1305). Same formula as app.js
+// from 80% (≤1265×570) to 100% (≥2545×1305). Same formula as app.js
 // autoScaleForViewport() so the two never disagree.
 try{
   var _s=parseFloat(localStorage.getItem('mindspark:uiScale'));
@@ -14,7 +14,7 @@ try{
     var _minW=1265, _maxW=2545, _minH=570, _maxH=1305;
     var _tw=Math.max(0,Math.min(1,(_w-_minW)/(_maxW-_minW)));
     var _th=Math.max(0,Math.min(1,(_h-_minH)/(_maxH-_minH)));
-    _s = 0.8 + Math.min(_tw,_th) * 0.45;
+    _s = 0.8 + Math.min(_tw,_th) * 0.2;
   }
   if(_s && _s!==1){
     document.documentElement.style.zoom=String(_s);
