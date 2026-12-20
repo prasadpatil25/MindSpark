@@ -29,7 +29,7 @@ import { extractConst } from './helpers/load-app-fns.mjs';
 const LAYOUT_CLASSES = {
   modern: [], classic: ['ui-classic'], mirror: ['ui-classic', 'ui-mirror'],
   rail: ['ui-rail'], zen: ['ui-zen'], dock: ['ui-dock'], split: ['ui-split'],
-  minimal: ['ui-minimal'], outline: ['ui-outline'],
+  minimal: ['ui-minimal'], outline: ['ui-outline'], studio: ['ui-studio'],
 };
 
 // Does `sel` apply to a <body> carrying exactly `state`, for element `target`?

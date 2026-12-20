@@ -5223,7 +5223,7 @@ body.ui-outline.outline-open .app{grid-template-columns:auto auto minmax(0,1fr)}
 body.ui-outline .topbar, body.ui-outline .statusbar{grid-column:2/-1}
 body.ui-outline .stage{grid-column:3;grid-row:3}
 body.ui-outline #mdToggle{display:none}
-body:not(.ui-outline) #outlineBtn{display:none}
+body:not(.ui-outline):not(.ui-studio) #outlineBtn{display:none}
 #outlinePane{
   grid-column:2;grid-row:3;display:flex;flex-direction:column;min-width:0;min-height:0;
   width:0;overflow:hidden;background:var(--paper);border-right:1px solid var(--line);
@@ -5258,6 +5258,126 @@ body.ui-outline.focus-mode .stage{grid-column:1;grid-row:3;width:calc(100vw / va
 body.ui-outline.shared-view .app{grid-template-columns:auto minmax(0,1fr)}
 body.ui-outline.shared-view #outlinePane{display:none}
 body.ui-outline.shared-view .stage{grid-column:2;grid-row:3}
+
+/* ---- Studio pills: Loom-inspired full-bleed canvas with frosted floating
+   pill chrome, bottom-left minimap card above a compact zoom pill, slide-over
+   sidebar, and on-demand floating outline drawer (bottom sheet on phones). ---- */
+body.ui-studio .app{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr)}
+body.ui-studio .stage{grid-column:1;grid-row:1}
+body.ui-studio .statusbar{display:none}
+body.ui-studio .side-rail, body.ui-studio .side-resize{display:none}
+body.ui-studio .side{
+  position:fixed;top:12px;left:12px;bottom:12px;width:min(300px,86vw);z-index:400;
+  background:color-mix(in srgb, var(--chrome) 92%, transparent);
+  backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  border:1px solid var(--chrome-edge);border-radius:18px;
+  box-shadow:var(--shadow-lg);
+  transform:translateX(calc(-100% - 24px));
+  transition:transform .24s cubic-bezier(.22,1,.36,1);
+}
+body.ui-studio.side-open .side{transform:translateX(0)}
+/* Closed panels are hidden once they have slid away, not just moved off screen:
+   Tab must not land on a control nobody can see. */
+body.ui-studio:not(.side-open) .side{visibility:hidden;transition:transform .24s cubic-bezier(.22,1,.36,1), visibility 0s .24s}
+body.ui-studio .topbar{
+  position:absolute;top:14px;left:14px;right:14px;z-index:30;pointer-events:none;
+  background:none;border-bottom:none;padding:0;flex-wrap:nowrap;gap:8px;align-items:center;
+}
+body.ui-studio .topbar.tb-wrap{flex-wrap:wrap}
+body.ui-studio .topbar > *{pointer-events:auto}
+body.ui-studio .tb-group{
+  background:color-mix(in srgb, var(--chrome) 86%, transparent);
+  backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+  border:1px solid var(--chrome-edge);border-radius:999px;padding:4px;
+  box-shadow:var(--shadow);gap:2px;
+}
+body.ui-studio .tb-group .tb{border-radius:999px}
+body.ui-studio .tb-sep{display:none}
+body.ui-studio .title-edit{
+  max-width:min(240px, 28vw);padding:7px 14px;border-radius:999px;
+  background:color-mix(in srgb, var(--chrome) 86%, transparent);
+  backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+  border:1px solid var(--chrome-edge);box-shadow:var(--shadow);
+}
+body.ui-studio .search-wrap{
+  background:color-mix(in srgb, var(--chrome) 86%, transparent);
+  backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+  border:1px solid var(--chrome-edge);border-radius:999px;box-shadow:var(--shadow);
+}
+body.ui-studio .search-wrap.open{background:var(--paper-2)}
+body.ui-studio .save-pill{
+  margin:0;border-radius:999px;
+  background:color-mix(in srgb, var(--chrome) 86%, transparent);
+  backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+  border:1px solid var(--chrome-edge);box-shadow:var(--shadow);
+}
+body.ui-studio .overview{
+  position:absolute;bottom:62px;left:14px;right:auto;z-index:29;
+  flex-direction:column;align-items:stretch;gap:0;padding:0;
+  background:none;border:none;box-shadow:none;
+}
+body.ui-studio .overview .minimap{
+  width:176px;height:112px;border-radius:14px;
+  background:color-mix(in srgb, var(--chrome) 84%, transparent);
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border:1px solid var(--chrome-edge);box-shadow:var(--shadow);
+}
+body.ui-studio .overview-toggle{display:none}
+body.ui-studio .zoom-row{
+  position:absolute;bottom:14px;left:14px;right:auto;z-index:30;
+  flex-direction:row;align-items:center;gap:2px;padding:3px 5px;
+  background:color-mix(in srgb, var(--chrome) 86%, transparent);
+  backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+  border:1px solid var(--chrome-edge);border-radius:999px;
+  box-shadow:var(--shadow);
+}
+body.ui-studio .zoom-row button{width:30px;height:30px;border-radius:999px;font-size:15px}
+body.ui-studio #zoomSlider{display:none}
+body.ui-studio .hint{
+  position:absolute;bottom:14px;right:14px;left:auto;z-index:20;
+  background:var(--chrome);
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border:1px solid var(--chrome-edge);border-radius:999px;
+  padding:7px 14px;box-shadow:var(--shadow);font-size:11.5px;color:var(--ink-soft);
+  max-width:min(460px, 52vw);
+}
+body.ui-studio .breadcrumb{top:64px;left:50%;transform:translateX(-50%) translateY(-4px)}
+body.ui-studio .breadcrumb.shown{transform:translateX(-50%) translateY(0)}
+body.ui-studio #outlinePane{
+  position:fixed;top:68px;left:14px;bottom:188px;z-index:45;
+  width:min(276px, 26vw);border-radius:16px;
+  background:color-mix(in srgb, var(--chrome) 90%, transparent);
+  backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  border:1px solid var(--chrome-edge);box-shadow:var(--shadow-lg);
+  transition:opacity .18s ease, transform .2s cubic-bezier(.22,1,.36,1);
+}
+body.ui-studio:not(.outline-open) #outlinePane{visibility:hidden;transition:opacity .18s ease, transform .2s cubic-bezier(.22,1,.36,1), visibility 0s .2s;opacity:0;transform:translateX(-12px);pointer-events:none;width:min(276px, 26vw)}
+body.ui-studio.outline-open #outlinePane{opacity:1;transform:translateX(0);pointer-events:auto}
+body.ui-studio.md-ready .app{grid-template-columns:auto minmax(0,1fr)}
+body.ui-studio #mdPane{grid-column:1;grid-row:1}
+body.ui-studio.md-ready .stage{grid-column:2;grid-row:1}
+body.ui-studio.tabs-on .app{grid-template-rows:auto minmax(0,1fr)}
+body.ui-studio.tabs-on #tabStrip{grid-column:1;grid-row:1;display:flex}
+body.ui-studio.tabs-on .stage{grid-column:1;grid-row:2}
+body.ui-studio.tabs-on.md-ready .app{grid-template-columns:auto minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+body.ui-studio.tabs-on.md-ready #tabStrip{grid-column:1/-1;grid-row:1}
+body.ui-studio.tabs-on #mdPane{grid-column:1;grid-row:2}
+body.ui-studio.tabs-on.md-ready .stage{grid-column:2;grid-row:2}
+body.ui-studio.focus-mode .overview,
+body.ui-studio.focus-mode .zoom-row,
+body.ui-studio.focus-mode .hint,
+body.ui-studio.focus-mode #outlinePane,
+body.ui-studio.shared-view .overview,
+body.ui-studio.shared-view #outlinePane{display:none !important}
+/* Focus mode is canvas only: these outrank the pane and tab placements above. */
+body.ui-studio.focus-mode #mdPane, body.ui-studio.focus-mode #tabStrip{display:none !important}
+body.ui-studio.focus-mode .app{grid-template-columns:1fr !important;grid-template-rows:minmax(0,1fr) !important}
+body.ui-studio.focus-mode .stage{grid-column:1 !important;grid-row:1 !important}
+/* The live-session pill sits beside the zoom pill, not on top of it. */
+body.ui-studio #collabPill{left:194px}
+body.ui-studio.shared-view .app{padding-top:var(--shared-banner-h, 42px)}
+body.ui-studio.shared-view .breadcrumb{top:97px;left:50%;transform:translateX(-50%) translateY(-4px)}
+body.ui-studio.shared-view .breadcrumb.shown{transform:translateX(-50%) translateY(0)}
 
 @media (max-width:720px){
   #deckBar{top:8px;left:8px;right:8px;transform:none;max-width:none}
@@ -5327,6 +5447,19 @@ body.ui-outline.shared-view .stage{grid-column:2;grid-row:3}
      way out; give both controls back. */
   body.ui-split #mdToggle{display:grid}
   body.ui-split #mdPane .md-close{display:inline-block}
+  body.ui-studio .side{top:0;left:0;bottom:0;border-radius:0 18px 18px 0;width:min(300px, 88vw)}
+  body.ui-studio .side.collapsed{width:min(300px, 88vw) !important}
+  /* The phone scrim follows .collapsed; this slide-over opens with .side-open. */
+  body.ui-studio:not(.side-open) .stage::after{content:none !important}
+  body.ui-studio .topbar{top:10px;left:10px;right:10px;gap:6px}
+  body.ui-studio .title-edit{max-width:40vw;padding:6px 12px;font-size:14px}
+  body.ui-studio .overview, body.ui-studio .hint{display:none}
+  body.ui-studio .zoom-row{bottom:max(12px, env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);padding:4px 6px}
+  body.ui-studio .zoom-row button{width:38px;height:38px;font-size:17px}
+  body.ui-studio #collabPill{left:50%;transform:translateX(-50%);bottom:calc(max(12px, env(safe-area-inset-bottom)) + 56px)}
+  body.ui-studio #outlinePane{top:auto;left:10px;right:10px;bottom:max(66px, calc(env(safe-area-inset-bottom) + 58px));width:auto;max-height:50dvh;border-radius:16px}
+  body.ui-studio:not(.outline-open) #outlinePane{width:auto;transform:translateY(14px)}
+  body.ui-studio.outline-open #outlinePane{transform:translateY(0)}
 }
 
 /* ===== Smooth theme switching =====

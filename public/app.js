@@ -14768,8 +14768,8 @@ let _sideExpandedW = 268;   // cached logical width of the expanded sidebar
 // the reframe delta is (expanded width - rail width), not the whole width.
 const SIDE_RAIL_W = 36;
 function toggleSidePanel(){
-  // Zen write has no grid sidebar - it is a slide-over overlay toggled via side-open
-  if(document.body.classList.contains('ui-zen')){
+  // Zen write and Studio have no grid sidebar - it is a slide-over overlay toggled via side-open
+  if(document.body.classList.contains('ui-zen') || document.body.classList.contains('ui-studio')){
     document.body.classList.toggle('side-open');
     return;
   }
@@ -16793,10 +16793,12 @@ const UI_LAYOUTS = [
   {id:'split',   name:'Split<br>editor'},
   {id:'minimal', name:'Minimal<br>clean'},
   {id:'mirror',  name:'Mirror<br>floating'},
-  {id:'outline', name:'Outline<br>dock'}
+  {id:'outline', name:'Outline<br>dock'},
+  {id:'studio',  name:'Studio<br>pills'}
 ];
 // ===== Outline dock - a live tree panel mirroring the map hierarchy =====
-// Only exists in the ui-outline layout; the ▤ button toggles it (body class
+// Exists in the ui-outline layout (a docked column) and in ui-studio (a drawer
+// floating over the canvas, closed until asked for); the ▤ button toggles it (body class
 // outline-open). Rows select + centre the node; the twist folds a branch in
 // the outline only - the map itself is never touched. Rebuilt by render()
 // alongside the breadcrumb, with a html-compare so steady state costs nothing.
@@ -16927,7 +16929,7 @@ function olKeydown(e){
 }
 function renderOutline(){
   const pane=document.getElementById('outlinePane');
-  if(!pane || !document.body.classList.contains('ui-outline')) return;
+  if(!pane || !(document.body.classList.contains('ui-outline') || document.body.classList.contains('ui-studio'))) return;
   // A folded dock is invisible. Rebuilding 1500 rows for it on every edit is
   // wasted work; the toggle below renders it when it opens.
   if(!document.body.classList.contains('outline-open')) return;
@@ -17003,12 +17005,14 @@ function renderOutline(){
   _olPrev=html; _olLabels=labels; _olSel=sel;
 }
 $('#outlineBtn')?.addEventListener('click',()=>{
-  if(!document.body.classList.contains('ui-outline')) return;
+  if(!(document.body.classList.contains('ui-outline') || document.body.classList.contains('ui-studio'))) return;
   document.body.classList.toggle('outline-open');
   // It was skipped while folded, so render it now - inside a child index, or
   // childrenOf() degrades to a full scan per node on a big map.
   if(document.body.classList.contains('outline-open')) withChildIndex(renderOutline);
-  refitStageAfterChrome();   // the dock takes 280px off the canvas - re-fit once it has slid
+  // The dock takes 280px off the canvas - re-fit once it has slid. Studio's
+  // drawer floats over it, so there the user's pan and zoom stay put.
+  if(document.body.classList.contains('ui-outline')) refitStageAfterChrome();
 });
 
 // ===== Tabs - browser-style strip for open maps =====
@@ -17145,11 +17149,11 @@ function sideToggleGroup(topbar, toggleSide){
 // There the toggle moves to the start of the bar, where the floating shells
 // already keep it, and it goes home again once the window is wider than the
 // breakpoint (a phone turned to landscape). Every other shell places it
-// itself: classic, rail and zen in the bar, dock in the dock, and minimal
+// itself: classic, rail, zen and studio in the bar, dock in the dock, and minimal
 // hides it behind its launcher.
 function placeSideToggle(){
   const b=document.body.classList;
-  if(['ui-classic','ui-rail','ui-zen','ui-dock','ui-minimal'].some(c=>b.contains(c))) return;
+  if(['ui-classic','ui-rail','ui-zen','ui-dock','ui-minimal','ui-studio'].some(c=>b.contains(c))) return;
   const topbar=document.querySelector('.topbar'), toggleSide=$('#toggleSide'), brand=document.querySelector('.brand');
   if(!topbar || !toggleSide || !brand) return;
   if(window.matchMedia('(max-width: 720px)').matches){
@@ -17174,7 +17178,10 @@ function refitStageAfterChrome(){
 function applyUiLayout(id){
   const classic=(id==='classic'||id==='mirror'), rail=(id==='rail'), zen=(id==='zen'),
         dock=(id==='dock'), split=(id==='split'), minimal=(id==='minimal'), mirror=(id==='mirror'),
-        outline=(id==='outline');
+        outline=(id==='outline'), studio=(id==='studio');
+  // Studio clears the sidebar's .collapsed; off it, a phone's sidebar is closed
+  // only while it has that class, and not every branch below puts it back.
+  if(!studio && document.body.classList.contains('ui-studio') && window.matchMedia('(max-width: 720px)').matches) $('#side').classList.add('collapsed');
   document.body.classList.toggle('ui-classic', classic);   // mirror reuses every classic rule
   document.body.classList.toggle('ui-rail', rail);
   document.body.classList.toggle('ui-zen', zen);
@@ -17183,8 +17190,9 @@ function applyUiLayout(id){
   document.body.classList.toggle('ui-minimal', minimal);
   document.body.classList.toggle('ui-mirror', mirror);
   document.body.classList.toggle('ui-outline', outline);
+  document.body.classList.toggle('ui-studio', studio);
   document.body.classList.remove('outline-open');   // the outline dock starts folded
-  if(!outline){
+  if(!outline && !studio){
     document.getElementById('outlinePane')?.remove();
     _olPrev='';
     // A fresh pane must render, never hit the shape/label caches.
@@ -17342,6 +17350,21 @@ function applyUiLayout(id){
     ensureOutlinePane();
     document.body.classList.add('outline-open');   // before rendering: a folded dock skips the pass
     withChildIndex(renderOutline);
+  }else if(studio){
+    // Studio pills: the canvas fills the window and the chrome floats over it
+    // as frosted pills. restoreShell() first, so whatever the previous layout
+    // reparented is home before the pieces are lifted onto the stage.
+    restoreShell();
+    stage.appendChild(topbar);
+    stage.appendChild(overview);
+    stage.appendChild(zoomRow);
+    stage.appendChild(hint);
+    const grp=sideToggleGroup(topbar, toggleSide);
+    grp.after(titleEdit);                        // title beside the ☰ group, as classic
+    [$('#userPill'),$('#tokenTotal'),$('#savePill')].forEach(p=>{ if(p) topbar.appendChild(p); });
+    overview.classList.remove('collapsed');      // its chevron is hidden here
+    side.classList.remove('collapsed');          // a slide-over: side-open shows it, on phones too
+    ensureOutlinePane();                         // the drawer starts closed; ▤ opens it
   }else if(minimal){
     // Minimal: the plain modern shell with the sidebar removed entirely - no
     // column, no slide-over. The compact ＋ stays in the brand row; the
@@ -17671,11 +17694,11 @@ function wireZen(){
 }
 wireZen();
 function toggleDockSide(){ document.body.classList.toggle('side-open'); }
-// Dock/Minimal/Zen layouts: clicking anywhere outside the slide-over (or its
+// Dock/Minimal/Zen/Studio layouts: clicking anywhere outside the slide-over (or its
 // tabs/toggle) closes it again. Guarded so no other layout is affected.
 document.addEventListener('click',e=>{
   if(document.body.classList.contains('side-open')
-     && (document.body.classList.contains('ui-dock') || document.body.classList.contains('ui-minimal') || document.body.classList.contains('ui-zen'))
+     && (document.body.classList.contains('ui-dock') || document.body.classList.contains('ui-minimal') || document.body.classList.contains('ui-zen') || document.body.classList.contains('ui-studio'))
      && !e.target.closest('.side, #toggleSide, .side-tabs')) document.body.classList.remove('side-open');
 });
 function buildUiLayoutThumb(id){
@@ -17706,6 +17729,13 @@ function buildUiLayoutThumb(id){
     <rect x="21" y="12" width="8"  height="2" rx="1" fill="var(--ink-soft,#bbb)"/>
     <rect x="25" y="17" width="8"  height="2" rx="1" fill="var(--ink-soft,#bbb)"/>
     <rect x="25" y="22" width="8"  height="2" rx="1" fill="var(--ink-soft,#bbb)"/>
+  </svg></span>`;
+  if(id==='studio') return `<span class="style-thumb"><svg viewBox="0 0 70 40" width="70" height="40">
+    <rect x="2"  y="2"  width="66" height="36" rx="4" fill="var(--paper-2,#ddd)" stroke="var(--line)"/>
+    <rect x="6"  y="5"  width="18" height="6"  rx="3" fill="var(--chrome,#eee)" stroke="var(--line)"/>
+    <rect x="42" y="5"  width="22" height="6"  rx="3" fill="var(--chrome,#eee)" stroke="var(--line)"/>
+    <rect x="6"  y="19" width="16" height="9"  rx="2" fill="var(--chrome,#eee)" stroke="var(--line)"/>
+    <rect x="6"  y="30" width="16" height="5"  rx="2.5" fill="var(--chrome,#eee)" stroke="var(--line)"/>
   </svg></span>`;
   if(id==='minimal') return `<span class="style-thumb"><svg viewBox="0 0 70 40" width="70" height="40">
     <rect x="2"  y="2"  width="66" height="8"  rx="2" fill="var(--chrome,#eee)" stroke="var(--line)"/>
@@ -18062,7 +18092,8 @@ $('#themeBtn').onclick=(e)=>{
                   : (document.body.classList.contains('ui-mirror') ? 'mirror'
                   : (document.body.classList.contains('ui-classic') ? 'classic'
                   : (document.body.classList.contains('ui-outline') ? 'outline'
-                  : (document.body.classList.contains('ui-minimal') ? 'minimal' : 'modern')))))));
+                  : (document.body.classList.contains('ui-studio') ? 'studio'
+                  : (document.body.classList.contains('ui-minimal') ? 'minimal' : 'modern'))))))));
   // The colour-theme picker shows 20 curated built-ins in a 2-row
   // horizontally scrollable grid (like Layout), with the Add theme tile
   // at the end; remaining 45 themes via Add theme → library grid.

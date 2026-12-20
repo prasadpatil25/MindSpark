@@ -270,11 +270,15 @@ describe('the sidebar toggle on a phone', () => {
   });
 
   test('the shells that place the toggle themselves are left alone', () => {
-    for (const shell of ['ui-classic', 'ui-rail', 'ui-zen', 'ui-dock', 'ui-minimal']) {
+    for (const shell of ['ui-classic', 'ui-rail', 'ui-zen', 'ui-dock', 'ui-minimal', 'ui-studio']) {
       const t = fixture([shell], true);
       t.placeSideToggle();
       assert.equal(t.toggle.parentElement, t.brand, shell + ' must not be rearranged here');
     }
+  });
+
+  test('studio dims the phone canvas only while its sidebar is open', () => {
+    assert.match(CSS, /body\.ui-studio:not\(\.side-open\) \.stage::after\{content:none !important\}/);
   });
 
   test('applyUiLayout places it, and a breakpoint change places it again', () => {
