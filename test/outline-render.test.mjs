@@ -152,7 +152,7 @@ test('the outline build always runs inside a child index', () => {
 
 test('applyUiLayout resets every outline cache when the pane is removed', () => {
   const fn = extractFunction('applyUiLayout');
-  assert.match(fn, /if\(!outline\)\{\s*document\.getElementById\('outlinePane'\)\?\.remove\(\);\s*_olPrev='';/, 
+  assert.match(fn, /if\(!outline && !studio\)\{\s*document\.getElementById\('outlinePane'\)\?\.remove\(\);\s*_olPrev='';/, 
     'removing the pane must clear the html-compare cache so the next fresh pane renders');
   assert.match(fn, /_olShape=''; _olLabels=new Map\(\); _olSel=null;/, 'the shape, label and selection caches must reset too');
 });

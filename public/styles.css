@@ -3017,15 +3017,46 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
      rules themselves. Every layer fades to transparent rather than laying an
      opaque colour over part of the stage, which is the pairing that leaves a
      seam mid-fade - test/stage-theme-fade.test.mjs checks exactly that. */
-  :root[data-look="iitian"] .stage{
+  /* Drawn on .booklet-layer, not on .stage, so the paper moves with the map and
+     the question numbers stay on their lines: see .page-layer below. One
+     130px period (PAN_LAYERS in app.js) taller than the stage. */
+  :root[data-look="iitian"] .stage{ background-image:none; background-color:var(--paper); }
+  .booklet-layer{
+    position:absolute; left:0; right:0; top:-130px; height:calc(100% + 130px);
+    pointer-events:none; z-index:0; display:none;
+    will-change:transform; contain:paint;
+  }
+  :root[data-look="iitian"] .booklet-layer{
+    display:block;
     background-image:
       linear-gradient(90deg, transparent 0 64px, color-mix(in srgb, var(--accent) 35%, transparent) 64px 65px,
         transparent 65px 68px, color-mix(in srgb, var(--accent) 18%, transparent) 68px 69px, transparent 69px),
       repeating-linear-gradient(180deg, transparent 0 129px, color-mix(in srgb, var(--accent) 8%, transparent) 129px 130px),
       repeating-linear-gradient(180deg, transparent 0 25px, color-mix(in srgb, var(--line) 38%, transparent) 25px 26px);
     background-size:100% 100%,100% 130px,100% 26px;
-    background-color:var(--paper);
   }
+  /* Question numbers in the margin, in the student's hand. The box is a point
+     that follows the pan; only the numbers take clicks. Columns end at 30px
+     and 60px, inside the 64px rule, and the marks go just past the double
+     rule, where an examiner writes them. */
+  .exam-margin{ position:absolute; left:0; top:0; width:0; height:0; z-index:5; pointer-events:none; }
+  .exam-margin button{
+    position:absolute; top:0; width:30px; padding:0 1px 0 0; border:none; border-radius:4px;
+    background:none; cursor:pointer; pointer-events:auto;
+    font-family:Caveat, cursive; text-align:right; white-space:nowrap;
+  }
+  .exam-margin .exam-col0{ left:1px; }
+  .exam-margin .exam-col1{ left:31px; }
+  .exam-margin .exam-q{ color:var(--ink); font-size:19px; font-weight:700; line-height:20px; }
+  .exam-margin .exam-part{ color:var(--ink-soft); font-size:16px; font-weight:500; line-height:18px; }
+  .exam-margin button:hover{ color:var(--accent-text); }
+  .exam-margin button:focus-visible{ outline:2px solid var(--accent); outline-offset:-1px; }
+  .exam-margin .exam-q::after{
+    content:attr(data-marks); position:absolute; top:0;
+    color:var(--accent-text); font-size:17px;
+  }
+  .exam-margin .exam-col1::after{ left:43px; }
+  .exam-margin .exam-col0::after{ left:107px; }
   /* Squared chrome. No rule below declares background or color: the sweep in
      test/color-contrast.test.mjs measures the winning background and text
      through the cascade, so a look that repainted them would move every
@@ -3161,6 +3192,105 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
     border-radius:0; border:none;
     border-top:1.5px solid var(--ink); border-bottom:1.5px solid var(--ink);
     box-shadow:none;
+  }
+  /* Page-position ruler: a fixed right-edge rail with one tick per percent
+     (longer and labelled every fifth), a glowing accent needle with a
+     rolling three-digit percentage, a shaded bracket for the visible span,
+     a hover ghost line and pointer scrubbing. Mounted by app.js outside
+     LOOK_FX so the look registry keeps its single page-layer entry. The
+     rail is 60px wide and fades toward the map; hidden unless there is a
+     fine hover pointer in a desktop-width viewport, and animated by JS
+     transform/opacity only. */
+  .scholar-ruler{
+    position:fixed; top:0; right:0; z-index:19;   /* under the floating hint (20) and toolbars (30) */
+    width:60px; height:calc(100dvh / var(--ui-zoom, 1));
+    display:none; overflow:hidden; cursor:crosshair;
+    touch-action:none; -webkit-user-select:none; user-select:none;
+    font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .scholar-ruler.is-visible{ display:block; }
+  .scholar-ruler:focus-visible{ outline:1px solid var(--accent); outline-offset:-2px; }
+  .scholar-frost{
+    position:absolute; inset:0; pointer-events:none;
+    background:color-mix(in srgb, var(--paper) 55%, transparent);
+    -webkit-backdrop-filter:blur(9px); backdrop-filter:blur(9px);
+    -webkit-mask-image:linear-gradient(to left, #000 0 40%, rgba(0,0,0,.55) 72%, transparent 100%);
+    mask-image:linear-gradient(to left, #000 0 40%, rgba(0,0,0,.55) 72%, transparent 100%);
+  }
+  .scholar-track{ position:absolute; left:0; right:0; top:0; height:0; will-change:transform; }
+  .scholar-tick{ position:absolute; left:0; right:0; height:0; will-change:transform; }
+  .scholar-tick-line{
+    position:absolute; right:0; top:0; height:1px; width:10px;
+    background:var(--ink); transform-origin:right center;
+  }
+  .scholar-tick-line.major{ width:20px; }
+  .scholar-tick-label{
+    position:absolute; right:24px; top:0; transform:translateY(-50%);
+    font-size:9px; line-height:1; letter-spacing:.08em;
+    color:var(--ink); white-space:nowrap; pointer-events:none;
+  }
+  .scholar-bracket{
+    position:absolute; left:0; right:0; top:0; height:0; opacity:0;
+    pointer-events:none; will-change:transform,opacity;
+  }
+  .scholar-bracket-fill{ position:absolute; inset:0; background:var(--ink); }
+  .scholar-bracket-edge{ position:absolute; left:0; right:0; height:1px; background:var(--ink); opacity:.5; }
+  .scholar-bracket-top{ top:0; }
+  .scholar-bracket-bottom{ bottom:0; }
+  .scholar-needle{
+    position:absolute; left:0; right:0; top:0; height:0;
+    will-change:transform,opacity;
+  }
+  .scholar-needle-line{
+    position:absolute; left:0; right:0; top:0; height:1px;
+    background:var(--accent); box-shadow:0 0 6px var(--accent);
+  }
+  .scholar-readout{
+    position:absolute; right:2px; top:4px; white-space:nowrap;
+    font-size:9px; line-height:1; letter-spacing:.08em;
+    color:var(--accent-text);
+  }
+  .scholar-digits{ display:inline-flex; align-items:flex-start; height:1em; line-height:1; overflow:hidden; vertical-align:top; }
+  /* The column is a full 0-9 strip that slides; only .scholar-digits clips. A
+     clip here would slide away with the strip and blank every digit but 0. */
+  .scholar-digit-col{
+    display:flex; flex-direction:column;
+    will-change:transform; transition:transform .18s cubic-bezier(.2,.8,.2,1);
+  }
+  .scholar-digit-col>span{ display:block; height:1em; line-height:1em; }
+  .scholar-pct{ margin-left:2px; }
+  /* Branch names: the map's main branches beside the rail, like the website's
+     section names. The box ignores the pointer so the map under it stays
+     draggable; only the names themselves take clicks. */
+  .scholar-branches{
+    position:fixed; top:0; right:60px; z-index:19; width:170px;
+    height:calc(100dvh / var(--ui-zoom, 1));
+    display:none; pointer-events:none;
+  }
+  .scholar-branches.is-visible{ display:block; }
+  .scholar-branch{
+    position:absolute; right:0; top:0; max-width:100%;
+    padding:1px 6px; border:none; border-radius:4px; cursor:pointer; pointer-events:auto;
+    background:color-mix(in srgb, var(--paper) 82%, transparent); color:var(--ink);
+    font:600 11px/16px var(--sans); text-align:right;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+    will-change:transform,opacity;
+  }
+  .scholar-branch:hover{ color:var(--accent-text); }
+  .scholar-branch:focus-visible{ outline:2px solid var(--accent); outline-offset:-1px; }
+  .scholar-ghost{
+    position:absolute; left:0; right:0; top:0; height:0; opacity:0;
+    pointer-events:none; will-change:transform,opacity;
+  }
+  .scholar-ghost-line{ position:absolute; left:0; right:0; top:-1.5px; height:3px; background:var(--ink); }
+  @media (max-width:1023px), (pointer:coarse), (hover:none){
+    .scholar-ruler, .scholar-branches{ display:none !important; }
+  }
+  @media (prefers-reduced-motion: reduce){
+    .scholar-ruler *{ transition:none !important; animation:none !important; }
+  }
+  @media print{
+    .scholar-ruler, .scholar-branches{ display:none !important; }
   }
 
 /* A sonar ping, because the static rings above are a DIAGRAM of sonar rather
@@ -4492,9 +4622,9 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
 
   /* ===== Display-size (UI scale) control in theme panel ===== */
   .theme-panel .tp-hint{ font-weight:400; text-transform:none; letter-spacing:0; color:var(--ink-soft); font-size:10.5px; margin-left:6px; }
-  .theme-panel .tp-scale{ display:flex; gap:6px; }
+  .theme-panel .tp-scale{ display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:6px; }
   .theme-panel .scale-opt{
-    flex:1; padding:5px 0; border:1px solid var(--chrome-edge); border-radius:8px;
+    padding:5px 0; border:1px solid var(--chrome-edge); border-radius:8px;
     background:var(--node-bg); color:var(--ink); cursor:pointer;
     font-family:var(--sans); font-size:12.5px; font-weight:600;
   }
@@ -5223,7 +5353,7 @@ body.ui-outline.outline-open .app{grid-template-columns:auto auto minmax(0,1fr)}
 body.ui-outline .topbar, body.ui-outline .statusbar{grid-column:2/-1}
 body.ui-outline .stage{grid-column:3;grid-row:3}
 body.ui-outline #mdToggle{display:none}
-body:not(.ui-outline) #outlineBtn{display:none}
+body:not(.ui-outline):not(.ui-studio) #outlineBtn{display:none}
 #outlinePane{
   grid-column:2;grid-row:3;display:flex;flex-direction:column;min-width:0;min-height:0;
   width:0;overflow:hidden;background:var(--paper);border-right:1px solid var(--line);
@@ -5258,6 +5388,126 @@ body.ui-outline.focus-mode .stage{grid-column:1;grid-row:3;width:calc(100vw / va
 body.ui-outline.shared-view .app{grid-template-columns:auto minmax(0,1fr)}
 body.ui-outline.shared-view #outlinePane{display:none}
 body.ui-outline.shared-view .stage{grid-column:2;grid-row:3}
+
+/* ---- Studio pills: Loom-inspired full-bleed canvas with frosted floating
+   pill chrome, bottom-left minimap card above a compact zoom pill, slide-over
+   sidebar, and on-demand floating outline drawer (bottom sheet on phones). ---- */
+body.ui-studio .app{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr)}
+body.ui-studio .stage{grid-column:1;grid-row:1}
+body.ui-studio .statusbar{display:none}
+body.ui-studio .side-rail, body.ui-studio .side-resize{display:none}
+body.ui-studio .side{
+  position:fixed;top:12px;left:12px;bottom:12px;width:min(300px,86vw);z-index:400;
+  background:color-mix(in srgb, var(--chrome) 92%, transparent);
+  backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  border:1px solid var(--chrome-edge);border-radius:18px;
+  box-shadow:var(--shadow-lg);
+  transform:translateX(calc(-100% - 24px));
+  transition:transform .24s cubic-bezier(.22,1,.36,1);
+}
+body.ui-studio.side-open .side{transform:translateX(0)}
+/* Closed panels are hidden once they have slid away, not just moved off screen:
+   Tab must not land on a control nobody can see. */
+body.ui-studio:not(.side-open) .side{visibility:hidden;transition:transform .24s cubic-bezier(.22,1,.36,1), visibility 0s .24s}
+body.ui-studio .topbar{
+  position:absolute;top:14px;left:14px;right:14px;z-index:30;pointer-events:none;
+  background:none;border-bottom:none;padding:0;flex-wrap:nowrap;gap:8px;align-items:center;
+}
+body.ui-studio .topbar.tb-wrap{flex-wrap:wrap}
+body.ui-studio .topbar > *{pointer-events:auto}
+body.ui-studio .tb-group{
+  background:color-mix(in srgb, var(--chrome) 86%, transparent);
+  backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+  border:1px solid var(--chrome-edge);border-radius:999px;padding:4px;
+  box-shadow:var(--shadow);gap:2px;
+}
+body.ui-studio .tb-group .tb{border-radius:999px}
+body.ui-studio .tb-sep{display:none}
+body.ui-studio .title-edit{
+  max-width:min(240px, 28vw);padding:7px 14px;border-radius:999px;
+  background:color-mix(in srgb, var(--chrome) 86%, transparent);
+  backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+  border:1px solid var(--chrome-edge);box-shadow:var(--shadow);
+}
+body.ui-studio .search-wrap{
+  background:color-mix(in srgb, var(--chrome) 86%, transparent);
+  backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+  border:1px solid var(--chrome-edge);border-radius:999px;box-shadow:var(--shadow);
+}
+body.ui-studio .search-wrap.open{background:var(--paper-2)}
+body.ui-studio .save-pill{
+  margin:0;border-radius:999px;
+  background:color-mix(in srgb, var(--chrome) 86%, transparent);
+  backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+  border:1px solid var(--chrome-edge);box-shadow:var(--shadow);
+}
+body.ui-studio .overview{
+  position:absolute;bottom:62px;left:14px;right:auto;z-index:29;
+  flex-direction:column;align-items:stretch;gap:0;padding:0;
+  background:none;border:none;box-shadow:none;
+}
+body.ui-studio .overview .minimap{
+  width:176px;height:112px;border-radius:14px;
+  background:color-mix(in srgb, var(--chrome) 84%, transparent);
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border:1px solid var(--chrome-edge);box-shadow:var(--shadow);
+}
+body.ui-studio .overview-toggle{display:none}
+body.ui-studio .zoom-row{
+  position:absolute;bottom:14px;left:14px;right:auto;z-index:30;
+  flex-direction:row;align-items:center;gap:2px;padding:3px 5px;
+  background:color-mix(in srgb, var(--chrome) 86%, transparent);
+  backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+  border:1px solid var(--chrome-edge);border-radius:999px;
+  box-shadow:var(--shadow);
+}
+body.ui-studio .zoom-row button{width:30px;height:30px;border-radius:999px;font-size:15px}
+body.ui-studio #zoomSlider{display:none}
+body.ui-studio .hint{
+  position:absolute;bottom:14px;right:14px;left:auto;z-index:20;
+  background:var(--chrome);
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border:1px solid var(--chrome-edge);border-radius:999px;
+  padding:7px 14px;box-shadow:var(--shadow);font-size:11.5px;color:var(--ink-soft);
+  max-width:min(460px, 52vw);
+}
+body.ui-studio .breadcrumb{top:64px;left:50%;transform:translateX(-50%) translateY(-4px)}
+body.ui-studio .breadcrumb.shown{transform:translateX(-50%) translateY(0)}
+body.ui-studio #outlinePane{
+  position:fixed;top:68px;left:14px;bottom:188px;z-index:45;
+  width:min(276px, 26vw);border-radius:16px;
+  background:color-mix(in srgb, var(--chrome) 90%, transparent);
+  backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  border:1px solid var(--chrome-edge);box-shadow:var(--shadow-lg);
+  transition:opacity .18s ease, transform .2s cubic-bezier(.22,1,.36,1);
+}
+body.ui-studio:not(.outline-open) #outlinePane{visibility:hidden;transition:opacity .18s ease, transform .2s cubic-bezier(.22,1,.36,1), visibility 0s .2s;opacity:0;transform:translateX(-12px);pointer-events:none;width:min(276px, 26vw)}
+body.ui-studio.outline-open #outlinePane{opacity:1;transform:translateX(0);pointer-events:auto}
+body.ui-studio.md-ready .app{grid-template-columns:auto minmax(0,1fr)}
+body.ui-studio #mdPane{grid-column:1;grid-row:1}
+body.ui-studio.md-ready .stage{grid-column:2;grid-row:1}
+body.ui-studio.tabs-on .app{grid-template-rows:auto minmax(0,1fr)}
+body.ui-studio.tabs-on #tabStrip{grid-column:1;grid-row:1;display:flex}
+body.ui-studio.tabs-on .stage{grid-column:1;grid-row:2}
+body.ui-studio.tabs-on.md-ready .app{grid-template-columns:auto minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+body.ui-studio.tabs-on.md-ready #tabStrip{grid-column:1/-1;grid-row:1}
+body.ui-studio.tabs-on #mdPane{grid-column:1;grid-row:2}
+body.ui-studio.tabs-on.md-ready .stage{grid-column:2;grid-row:2}
+body.ui-studio.focus-mode .overview,
+body.ui-studio.focus-mode .zoom-row,
+body.ui-studio.focus-mode .hint,
+body.ui-studio.focus-mode #outlinePane,
+body.ui-studio.shared-view .overview,
+body.ui-studio.shared-view #outlinePane{display:none !important}
+/* Focus mode is canvas only: these outrank the pane and tab placements above. */
+body.ui-studio.focus-mode #mdPane, body.ui-studio.focus-mode #tabStrip{display:none !important}
+body.ui-studio.focus-mode .app{grid-template-columns:1fr !important;grid-template-rows:minmax(0,1fr) !important}
+body.ui-studio.focus-mode .stage{grid-column:1 !important;grid-row:1 !important}
+/* The live-session pill sits beside the zoom pill, not on top of it. */
+body.ui-studio #collabPill{left:194px}
+body.ui-studio.shared-view .app{padding-top:var(--shared-banner-h, 42px)}
+body.ui-studio.shared-view .breadcrumb{top:97px;left:50%;transform:translateX(-50%) translateY(-4px)}
+body.ui-studio.shared-view .breadcrumb.shown{transform:translateX(-50%) translateY(0)}
 
 @media (max-width:720px){
   #deckBar{top:8px;left:8px;right:8px;transform:none;max-width:none}
@@ -5327,6 +5577,19 @@ body.ui-outline.shared-view .stage{grid-column:2;grid-row:3}
      way out; give both controls back. */
   body.ui-split #mdToggle{display:grid}
   body.ui-split #mdPane .md-close{display:inline-block}
+  body.ui-studio .side{top:0;left:0;bottom:0;border-radius:0 18px 18px 0;width:min(300px, 88vw)}
+  body.ui-studio .side.collapsed{width:min(300px, 88vw) !important}
+  /* The phone scrim follows .collapsed; this slide-over opens with .side-open. */
+  body.ui-studio:not(.side-open) .stage::after{content:none !important}
+  body.ui-studio .topbar{top:10px;left:10px;right:10px;gap:6px}
+  body.ui-studio .title-edit{max-width:40vw;padding:6px 12px;font-size:14px}
+  body.ui-studio .overview, body.ui-studio .hint{display:none}
+  body.ui-studio .zoom-row{bottom:max(12px, env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);padding:4px 6px}
+  body.ui-studio .zoom-row button{width:38px;height:38px;font-size:17px}
+  body.ui-studio #collabPill{left:50%;transform:translateX(-50%);bottom:calc(max(12px, env(safe-area-inset-bottom)) + 56px)}
+  body.ui-studio #outlinePane{top:auto;left:10px;right:10px;bottom:max(66px, calc(env(safe-area-inset-bottom) + 58px));width:auto;max-height:50dvh;border-radius:16px}
+  body.ui-studio:not(.outline-open) #outlinePane{width:auto;transform:translateY(14px)}
+  body.ui-studio.outline-open #outlinePane{transform:translateY(0)}
 }
 
 /* ===== Smooth theme switching =====

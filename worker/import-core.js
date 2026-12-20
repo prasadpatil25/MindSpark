@@ -19,12 +19,24 @@ async function gzipB64url(str){
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+async function sameSecret(a, b) {
+  const enc = new TextEncoder();
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(String(a))),
+    crypto.subtle.digest('SHA-256', enc.encode(String(b))),
+  ]);
+  const va = new Uint8Array(ha), vb = new Uint8Array(hb);
+  let diff = 0;
+  for (let i = 0; i < va.length; i++) diff |= va[i] ^ vb[i];
+  return diff === 0;
+}
+
 export async function handleImport(request, env){
   // Optional shared secret to stop your worker being used as a free service.
-  if (env.IMPORT_TOKEN && request.headers.get('Authorization') !== `Bearer ${env.IMPORT_TOKEN}`)
+  if (env.IMPORT_TOKEN && !(await sameSecret(request.headers.get('Authorization') || '', `Bearer ${env.IMPORT_TOKEN}`)))
     return J(401, { error: 'unauthorized' });
 
-  let spec; try { const _t = await request.text(); spec = JSON.parse(_t, (k, v) => (k === '__proto__' || k === 'constructor') ? undefined : v); } catch (e) { return J(400, { error: 'body must be valid JSON' }); }
+  let spec; try { const _t = await request.text(); spec = JSON.parse(_t, (k, v) => (k === '__proto__' || k === 'constructor' || k === 'prototype') ? undefined : v); } catch (e) { return J(400, { error: 'body must be valid JSON' }); }
   let map;  try { map = buildMapFromSpec(spec); } catch (e) { return J(400, { error: String(e && e.message || e) }); }
 
   // Same shape as the app's _shareePayload(); the shared view runs autoLayout()
@@ -76,7 +88,8 @@ export function buildMapFromSpec(spec){
     if (n.listType === 'ul' || n.listType === 'ol') { node.listType = n.listType; node.align = node.align || 'left'; }
     if (n.bold === true) node.bold = true;
     if (n.italic === true) node.italic = true;
-    if (n.highlight === true) node.highlight = true;
+    if (typeof n.highlight === 'string' && n.highlight.trim()) node.highlight = n.highlight.trim();
+    else if (n.highlight === true) node.highlight = '#fff3a0';
     if (n.align === 'left' || n.align === 'center' || n.align === 'right') node.align = n.align;
     // Checklist item: "done" or "todo".
     if (n.task === 'done' || n.task === 'todo') node.task = n.task;

@@ -7,8 +7,8 @@
 //     members:{ "<gh id>": { role:"editor"|"viewer", login:"<login>" }, ... },
 //     linkAccess:"none"|"view"|"edit" }     // "anyone with the link" capability
 // Legacy capability links (#shared=id:token) keep working via the stored editToken;
-// when an owner first claims a token-map, linkAccess defaults to "edit" so old links
-// don't break, and the owner can tighten it later (revoke = set linkAccess "none").
+// when an owner first claims a token-map, linkAccess defaults to "edit-auth" (requiring
+// sign-in), and the owner can tighten or relax it later (revoke = set linkAccess "none").
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();

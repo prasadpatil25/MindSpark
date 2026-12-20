@@ -491,6 +491,19 @@ describe('a look layer that follows the pan', () => {
     assert.ok(sizes.some(s => s.endsWith(` ${page}px`)), 'the header and footnote rules repeat once per page');
   });
 
+  test('the IITian booklet follows the pan on the same terms', () => {
+    const period = PAN_LAYERS['booklet-layer'];
+    const box = rule('.booklet-layer{');
+    assert.match(box, new RegExp(`top:-${period}px`));
+    assert.match(box, new RegExp(`height:calc\\(100% \\+ ${period}px\\)`));
+    assert.match(box, /pointer-events:\s*none/);
+    const look = rule(':root[data-look="iitian"] .booklet-layer{');
+    assert.match(look, /background-size:100% 100%,100% 130px,100% 26px/);
+    assert.equal(period % 130, 0);
+    const at = APP.indexOf("look==='iitian'");
+    assert.match(APP.slice(at, APP.indexOf('} else', at)), /panLayerOffset\(pad - miny, PAN_LAYERS\['booklet-layer'\], 1\)/);
+  });
+
   test('the layer follows a pan but is not hidden as motion', () => {
     const view = extractFunction('applyView');
     assert.match(view, /_syncPanLayer\(\)/, 'every pan, zoom and animated move goes through applyView');
