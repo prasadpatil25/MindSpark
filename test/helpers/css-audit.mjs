@@ -379,6 +379,9 @@ export const ROOT_SURFACE = {
   // surface its tick labels and accent readout sit on.
   '.scholar-tick-label': 'var(--paper)', '.scholar-readout': 'var(--paper)',
   '.scholar-branch': 'var(--paper)',
+  // Written straight on the booklet paper.
+  '.exam-margin': 'var(--paper)', '.exam-margin button': 'var(--paper)',
+  '.exam-q': 'var(--paper)', '.exam-part': 'var(--paper)',
 
   // The second half below covers selectors whose parent is a real DOM element
   // that the selector string does not name. `#tabRow .tab-close` never mentions

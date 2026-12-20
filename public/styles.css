@@ -3017,15 +3017,46 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
      rules themselves. Every layer fades to transparent rather than laying an
      opaque colour over part of the stage, which is the pairing that leaves a
      seam mid-fade - test/stage-theme-fade.test.mjs checks exactly that. */
-  :root[data-look="iitian"] .stage{
+  /* Drawn on .booklet-layer, not on .stage, so the paper moves with the map and
+     the question numbers stay on their lines: see .page-layer below. One
+     130px period (PAN_LAYERS in app.js) taller than the stage. */
+  :root[data-look="iitian"] .stage{ background-image:none; background-color:var(--paper); }
+  .booklet-layer{
+    position:absolute; left:0; right:0; top:-130px; height:calc(100% + 130px);
+    pointer-events:none; z-index:0; display:none;
+    will-change:transform; contain:paint;
+  }
+  :root[data-look="iitian"] .booklet-layer{
+    display:block;
     background-image:
       linear-gradient(90deg, transparent 0 64px, color-mix(in srgb, var(--accent) 35%, transparent) 64px 65px,
         transparent 65px 68px, color-mix(in srgb, var(--accent) 18%, transparent) 68px 69px, transparent 69px),
       repeating-linear-gradient(180deg, transparent 0 129px, color-mix(in srgb, var(--accent) 8%, transparent) 129px 130px),
       repeating-linear-gradient(180deg, transparent 0 25px, color-mix(in srgb, var(--line) 38%, transparent) 25px 26px);
     background-size:100% 100%,100% 130px,100% 26px;
-    background-color:var(--paper);
   }
+  /* Question numbers in the margin, in the student's hand. The box is a point
+     that follows the pan; only the numbers take clicks. Columns end at 30px
+     and 60px, inside the 64px rule, and the marks go just past the double
+     rule, where an examiner writes them. */
+  .exam-margin{ position:absolute; left:0; top:0; width:0; height:0; z-index:5; pointer-events:none; }
+  .exam-margin button{
+    position:absolute; top:0; width:30px; padding:0 1px 0 0; border:none; border-radius:4px;
+    background:none; cursor:pointer; pointer-events:auto;
+    font-family:Caveat, cursive; text-align:right; white-space:nowrap;
+  }
+  .exam-margin .exam-col0{ left:1px; }
+  .exam-margin .exam-col1{ left:31px; }
+  .exam-margin .exam-q{ color:var(--ink); font-size:19px; font-weight:700; line-height:20px; }
+  .exam-margin .exam-part{ color:var(--ink-soft); font-size:16px; font-weight:500; line-height:18px; }
+  .exam-margin button:hover{ color:var(--accent-text); }
+  .exam-margin button:focus-visible{ outline:2px solid var(--accent); outline-offset:-1px; }
+  .exam-margin .exam-q::after{
+    content:attr(data-marks); position:absolute; top:0;
+    color:var(--accent-text); font-size:17px;
+  }
+  .exam-margin .exam-col1::after{ left:43px; }
+  .exam-margin .exam-col0::after{ left:107px; }
   /* Squared chrome. No rule below declares background or color: the sweep in
      test/color-contrast.test.mjs measures the winning background and text
      through the cascade, so a look that repainted them would move every

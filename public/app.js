@@ -2696,6 +2696,129 @@ function wireNodeButtons(box){
   });
 }
 
+/* ------------------------------------------------------------
+   IITian look: question numbers in the answer booklet's margin.
+
+   Each main branch is a question and its children are the parts, written in
+   the 64px margin level with their nodes. Two columns, as the map has two
+   sides: left-hand branches in the outer one, right-hand branches beside the
+   rule, so two branches at one height never share a spot.
+   ------------------------------------------------------------ */
+const EXAM_MARGIN = { gap:20, partsFrom:0.9 };
+let _examBox=null, _examItems=[], _examK=0;
+// 0 -> a, 25 -> z, 26 -> aa
+function examLetter(i){
+  let s = '';
+  for(let n = i + 1; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(97 + (n - 1) % 26) + s;
+  return s;
+}
+// Number the branches the way the map is read: down the right side, then the
+// left. `branches` are {id, side, x, y, parts}; col 1 is the column by the rule.
+function examQuestions(branches){
+  const down = (a, b) => a.y - b.y || a.x - b.x;
+  const right = branches.filter(b => b.side !== 'left').sort(down);
+  const left = branches.filter(b => b.side === 'left').sort(down);
+  return [...right, ...left].map((b, i) => ({...b, no: i + 1, col: i < right.length ? 1 : 0,
+    parts: b.parts.slice().sort(down).map((p, j) => ({...p, letter: examLetter(j)}))}));
+}
+// Marks go to the right of both columns, so next to an outer-column question
+// they would read as its neighbour's: those carry their number.
+function examMarks(q){
+  return q.marks && (q.col ? q.marks : 'Q' + q.no + ' ' + q.marks);
+}
+// Where everything sits at zoom k, in map-relative px (add the pan). Returns a
+// Map of node id -> y; anything missing from it is not shown. Every question
+// gets a place. A part is written only when zoomed in far enough, and only if
+// it has its own line, so a layout that puts siblings side by side never piles
+// them up. With parts showing, the number goes on the line above the first one.
+function examPlace(questions, k, gap, partsFrom){
+  const at = new Map();
+  for(const col of [0, 1]){
+    const qs = questions.filter(q => q.col === col).map(q => {
+      const parts = k >= partsFrom ? q.parts : [];
+      return {id: q.id, parts, want: parts.length ? parts[0].y * k - gap : q.y * k};
+    }).sort((a, b) => a.want - b.want);
+    const ys = rulerSpread(qs.map(q => q.want), -Infinity, Infinity, gap);
+    qs.forEach((q, i) => at.set(q.id, ys[i]));
+    const parts = qs.flatMap(q => q.parts.map(p => ({id: p.id, y: p.y * k}))).sort((a, b) => a.y - b.y);
+    let last = -Infinity, next = 0;
+    for(const p of parts){
+      while(next < ys.length && ys[next] <= p.y) last = Math.max(last, ys[next++]);
+      const clear = gap * 0.8;
+      if(p.y - last < clear || (next < ys.length && ys[next] - p.y < clear)) continue;
+      at.set(p.id, p.y);
+      last = p.y;
+    }
+  }
+  return at;
+}
+// The open map's questions. Shared by the screen and the PNG export.
+function examFromMap(){
+  const root = map && map.nodes[map.rootId];
+  if(!root || root.collapsed) return [];
+  const mid = n => n.y + (n.h || 40) / 2;
+  return withChildIndex(() => examQuestions(childrenOf(map.rootId).map(id => {
+    const n = map.nodes[id], prog = taskProgress(id);
+    return {id, side: n.side, x: n.x, y: mid(n), name: nodeFirstLine(n),
+      marks: prog.total ? prog.done + '/' + prog.total : '',
+      parts: n.collapsed ? [] : childrenOf(id).map(c => ({id: c, x: map.nodes[c].x, y: mid(map.nodes[c]), name: nodeFirstLine(map.nodes[c])}))};
+  })));
+}
+// Called from applyLook(): mounted for this look, gone with it.
+function _syncExamMarginLook(){
+  const on = document.documentElement.getAttribute('data-look') === 'iitian';
+  if(!on){
+    if(_examBox) _examBox.remove();
+    _examBox = null; _examItems = [];
+    return;
+  }
+  if(!_examBox){
+    _examBox = document.createElement('nav');
+    _examBox.className = 'exam-margin';
+    _examBox.setAttribute('aria-label', 'Questions');
+    wireNodeButtons(_examBox);
+    viewport.after(_examBox);
+  }
+  _syncExamMargin();
+}
+// After every render: names, order, progress or heights may have changed.
+function _syncExamMargin(){
+  if(!_examBox) return;
+  const qs = examFromMap();
+  _examItems = syncNodeButtons(_examBox, _examItems, qs.flatMap(q => [
+    {id: q.id, text: 'Q' + q.no, name: q.name, cls: 'exam-q exam-col' + q.col, q},
+    ...q.parts.map(p => ({id: p.id, text: '(' + p.letter + ')', name: p.name, cls: 'exam-part exam-col' + q.col}))
+  ]));
+  for(const it of _examItems){
+    if(it.q){
+      const marks = examMarks(it.q);
+      if((it.el.dataset.marks || '') !== marks) it.el.dataset.marks = marks;
+      it.el.setAttribute('aria-label', 'Question ' + it.q.no + ': ' + it.name + (it.q.marks ? ', ' + it.q.marks.replace('/', ' of ') + ' tasks done' : ''));
+    }else{
+      // The questions are the Tab stops; a stop per part would put the whole
+      // map in the tab order a second time.
+      it.el.tabIndex = -1;
+      it.el.setAttribute('aria-label', it.name);
+    }
+  }
+  _examK = 0;
+  _placeExamMargin();
+}
+// Every applyView(). A pan moves one element; the marks inside it are placed
+// again only when the zoom or the map changed.
+function _placeExamMargin(){
+  if(!_examBox) return;
+  _examBox.style.transform = `translate3d(0, ${view.y}px, 0)`;
+  if(view.k === _examK) return;
+  _examK = view.k;
+  const at = examPlace(_examItems.filter(it => it.q).map(it => it.q), view.k, EXAM_MARGIN.gap, EXAM_MARGIN.partsFrom);
+  for(const it of _examItems){
+    const y = at.get(it.id);
+    it.el.style.visibility = y == null ? 'hidden' : 'visible';
+    if(y != null) it.el.style.transform = `translate3d(0, ${y}px, 0) translateY(-50%)`;
+  }
+}
+
 // The root's visible children, top to bottom, as buttons beside the rail. Runs
 // after every render.
 function _syncRulerBranches(){
@@ -3072,6 +3195,7 @@ function applyView(){
   viewport.style.transform=`translate(${view.x}px,${view.y}px) scale(${view.k})`;
   _syncPanLayer();
   _syncScholarRuler();
+  _placeExamMargin();
   if(zoomVal) zoomVal.textContent=Math.round(view.k*100)+'%';
   if(_zoomSliderEl) _zoomSliderEl.value=Math.round(Math.min(300,Math.max(10,view.k*100)));
   // Keep the (in-viewport) node toolbar at a constant on-screen size AND a
@@ -8665,7 +8789,7 @@ function placeReparentedSubtree(childId, parentId){
 
 stage.addEventListener('mousedown',e=>{
   // Don't intercept clicks on the chrome / overlay UI.
-  if(e.target.closest('.topbar, .overview, .hint, .toast, .nodebar, .empty, .search-wrap, .save-pill, .tb-group, .side, .picker, .minimap, .breadcrumb')) return;
+  if(e.target.closest('.topbar, .overview, .hint, .toast, .nodebar, .empty, .search-wrap, .save-pill, .tb-group, .side, .picker, .minimap, .breadcrumb, .exam-margin')) return;
   const nodeEl=e.target.closest('.node');
   // If the click lands inside a node that's currently being edited, let
   // contentEditable handle it natively (text selection, cursor placement).
@@ -8826,7 +8950,7 @@ stage.addEventListener('touchstart', e=>{
   if(e.touches.length!==1) return;
   const t=e.touches[0];
   // Don't intercept taps on the chrome / overlay UI
-  if(t.target && t.target.closest && t.target.closest('.topbar, .overview, .hint, .toast, .nodebar, .empty, .search-wrap, .save-pill, .tb-group, .side, .picker, .notes-popup, .donate-modal, .theme-panel, .login-overlay, .user-pill, .minimap, .breadcrumb')) return;
+  if(t.target && t.target.closest && t.target.closest('.topbar, .overview, .hint, .toast, .nodebar, .empty, .search-wrap, .save-pill, .tb-group, .side, .picker, .notes-popup, .donate-modal, .theme-panel, .login-overlay, .user-pill, .minimap, .breadcrumb, .exam-margin')) return;
   const nodeEl=t.target.closest?.('.node');
   // Don't pan / drag when tapping inside a node that's being edited -
   // contentEditable needs to handle the touch for caret placement and selection.
@@ -9423,6 +9547,7 @@ function centreOn(id){
    ============================================================ */
 const MM_W=168, MM_H=120;
 function updateMinimap(){
+  _syncExamMargin();
   const mm=_mmEl; if(!mm) return;
   if(!map){ mm.innerHTML=''; mm._t=null; mm.style.display='none'; mm._prevRects=''; _scholarBounds=null; _syncScholarRuler(); return; }
   const hidden=hiddenSet();
@@ -14437,6 +14562,8 @@ async function exportPNG(opts){
   let minx=1e9,miny=1e9,maxx=-1e9,maxy=-1e9;
   ids.forEach(i=>{const n=map.nodes[i];minx=Math.min(minx,n.x);miny=Math.min(miny,n.y);maxx=Math.max(maxx,n.x+(n.w||120));maxy=Math.max(maxy,n.y+(n.h||40));});
   const pad=50;
+  // The answer booklet writes in its left margin; start the map to the right of it.
+  if(!noBg && document.documentElement.getAttribute('data-look')==='iitian') minx-=110;
   const W=(maxx-minx+pad*2),H=(maxy-miny+pad*2);
   const scale=pngExportScale(W, H, _isIOSLike());
   const cv=document.createElement('canvas');cv.width=W*scale;cv.height=H*scale;
@@ -14653,21 +14780,39 @@ async function exportPNG(opts){
       }
       ctx.globalAlpha=1; ctx.textAlign='start'; ctx.textBaseline='alphabetic'; ctx.shadowBlur=0;
     } else if(look==='iitian'){
-      // Answer booklet, the same three layers .stage paints: rules every 26px
+      // Answer booklet, the same three layers .booklet-layer paints: rules every 26px
       // at 38% line, an accent rule over every fifth one, and the double
       // margin down the left. Line positions match the CSS stops exactly (25,
       // 129, 64/68) or the PNG export drifts a pixel off the screen per tile.
       // The alphas are kept in lockstep with the CSS mix percentages so the
       // PNG does not come out with heavier rules than the screen shows.
+      // The rules follow the map on screen, so they are anchored to map y=0
+      // here too, as in the research-scholar branch below.
+      const y0 = panLayerOffset(pad - miny, PAN_LAYERS['booklet-layer'], 1);
       ctx.strokeStyle=lineColor; ctx.lineWidth=1; ctx.globalAlpha=0.38;
-      for(let y=25; y<H; y+=26){ ctx.beginPath(); ctx.moveTo(0,y+0.5); ctx.lineTo(W,y+0.5); ctx.stroke(); }
+      for(let y=panLayerOffset(y0+25,26); y<H; y+=26){ ctx.beginPath(); ctx.moveTo(0,y+0.5); ctx.lineTo(W,y+0.5); ctx.stroke(); }
       ctx.strokeStyle=accentColor; ctx.globalAlpha=0.08;
-      for(let y=129; y<H; y+=130){ ctx.beginPath(); ctx.moveTo(0,y+0.5); ctx.lineTo(W,y+0.5); ctx.stroke(); }
+      for(let y=panLayerOffset(y0+129,130); y<H; y+=130){ ctx.beginPath(); ctx.moveTo(0,y+0.5); ctx.lineTo(W,y+0.5); ctx.stroke(); }
       ctx.globalAlpha=0.35;
       ctx.beginPath(); ctx.moveTo(64.5,0); ctx.lineTo(64.5,H); ctx.stroke();
       ctx.globalAlpha=0.18;
       ctx.beginPath(); ctx.moveTo(68.5,0); ctx.lineTo(68.5,H); ctx.stroke();
       ctx.globalAlpha=1;
+      // The question numbers, placed by the same function as on screen.
+      const qs = examFromMap(), at = examPlace(qs, 1, EXAM_MARGIN.gap, EXAM_MARGIN.partsFrom);
+      const write = (id, text, x, font, color, align) => {
+        if(!at.has(id)) return;
+        ctx.font = font; ctx.fillStyle = color; ctx.textAlign = align;
+        ctx.fillText(text, x, at.get(id) + pad - miny);
+      };
+      ctx.save(); ctx.textBaseline='middle';
+      for(const q of qs){
+        const x = q.col ? 60 : 30;
+        write(q.id, 'Q'+q.no, x, '700 19px Caveat, cursive', css('--ink') || themeInk, 'right');
+        if(q.marks) write(q.id, examMarks(q), q.col ? 74 : 108, '700 17px Caveat, cursive', css('--accent-text') || accentColor, 'left');
+        for(const p of q.parts) write(p.id, '('+p.letter+')', x, '500 16px Caveat, cursive', css('--ink-soft') || themeInk, 'right');
+      }
+      ctx.restore();
     } else if(look==='research-scholar'){
       // Thesis draft, the five layers .page-layer paints, at the same stops:
       // line ticks every 26px (x 62-68) and a longer one every 130px (x 56-68),
@@ -17336,12 +17481,12 @@ async function applyGrootFace(){
 // prefers-reduced-motion hides the layers in CSS, and the canvas loop stops to
 // match.
 // LOOK_FX maps a look to the layer classes it mounts, top-most first.
-const LOOK_FX = { sailboat:['wave-layer','wave-layer-mid','wave-layer-far','swell-layer'], matrix:['matrix-rain'], mountain:['mountain-layer'], studio:['studio-layer'], 'research-scholar':['page-layer'] };
+const LOOK_FX = { sailboat:['wave-layer','wave-layer-mid','wave-layer-far','swell-layer'], matrix:['matrix-rain'], mountain:['mountain-layer'], studio:['studio-layer'], 'research-scholar':['page-layer'], iitian:['booklet-layer'] };
 // Layers that follow the map vertically instead of animating, and the period
 // their pattern repeats at: one thesis "page" for the Research Scholar gutter.
 // The CSS layer is this much taller than the stage, and the PNG painter anchors
 // its pattern with the same number, so the three cannot disagree.
-const PAN_LAYERS = { 'page-layer':520 };
+const PAN_LAYERS = { 'page-layer':520, 'booklet-layer':130 };
 let _fxEl=null, _fxEls=[], _fxLayers=null;
 // ---- Shared canvas plumbing (every animated look) ----
 // DPR sizing, the pause window that absorbs the 220ms side transition,
@@ -17736,6 +17881,7 @@ function applyLook(id){
   remeasureForLookFont(LOOKS.find(l=>l.id===id));
   _syncLookFx();
   _syncScholarRulerLook();
+  _syncExamMarginLook();
 }
 function remeasureForLookFont(look){
   if(look && look.font && look.font!=='inherit' && document.fonts && document.fonts.load){
