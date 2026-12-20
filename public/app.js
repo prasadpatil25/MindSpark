@@ -14908,7 +14908,7 @@ $('#hintClose').onclick=()=>$('#hint').style.display='none';
 // and a narrow-but-tall window both scale down correctly, not just one axis).
 // This is the DEFAULT and stays live - see maybeReapplyAutoScale() below - unless
 // the person picks a fixed percentage from the theme panel, which pins it.
-const UI_SCALE_RANGE = { minW:1265, maxW:2545, minH:570, maxH:1305, minS:0.8, maxS:1.0 };
+const UI_SCALE_RANGE = { minW:1265, maxW:2545, minH:570, maxH:1305, minS:0.8, maxS:1.25 };
 function autoScaleForViewport(w,h){
   const {minW,maxW,minH,maxH,minS,maxS}=UI_SCALE_RANGE;
   const clamp01=x=>Math.max(0,Math.min(1,x));
@@ -18137,7 +18137,7 @@ $('#themeBtn').onclick=(e)=>{
       <div class="tp-label">Display size <span class="tp-hint">scales the whole interface</span></div>
       <div class="tp-scale">
         <button class="scale-opt${isUiScaleAuto()?' active':''}" data-scale="auto">Auto</button>
-        ${[80,90,100,110,125].map(p=>`
+        ${[80,90,100,110,125,150,200].map(p=>`
           <button class="scale-opt${(!isUiScaleAuto() && p===Math.round(getUiScale()*100))?' active':''}" data-scale="${p}">${p}%</button>`).join('')}
       </div>
     </div>`;

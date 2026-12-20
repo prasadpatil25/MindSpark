@@ -4492,9 +4492,9 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
 
   /* ===== Display-size (UI scale) control in theme panel ===== */
   .theme-panel .tp-hint{ font-weight:400; text-transform:none; letter-spacing:0; color:var(--ink-soft); font-size:10.5px; margin-left:6px; }
-  .theme-panel .tp-scale{ display:flex; gap:6px; }
+  .theme-panel .tp-scale{ display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:6px; }
   .theme-panel .scale-opt{
-    flex:1; padding:5px 0; border:1px solid var(--chrome-edge); border-radius:8px;
+    padding:5px 0; border:1px solid var(--chrome-edge); border-radius:8px;
     background:var(--node-bg); color:var(--ink); cursor:pointer;
     font-family:var(--sans); font-size:12.5px; font-weight:600;
   }
