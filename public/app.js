@@ -14403,6 +14403,11 @@ function exportCssReader(print){
 // opts.print: use light-theme colours (exportCssReader), skip the paper colour
 // and the look's texture/scenery (cards, edges and badges are kept) and hand
 // the image to the browser's print dialog instead of downloading it.
+// rgba(255,250,240,.7) -> rgba(255,250,240,0)
+function glowFadeStop(rgb){
+  const [r,g,b]=rgb.match(/[\d.]+/g);
+  return `rgba(${r},${g},${b},0)`;
+}
 async function exportPNG(opts){
   opts=opts||{};
   const noBg=!!opts.print;
@@ -14862,8 +14867,10 @@ async function exportPNG(opts){
         const r = Math.max(W, H/0.6) * 0.85;
         const g = ctx.createRadialGradient(W/2, 0, 0, W/2, 0, r);
         g.addColorStop(0, m[0]);
-        g.addColorStop(0.6, 'transparent');
-        g.addColorStop(1, 'transparent');
+        // Fade to the glow's own colour at zero alpha. Canvas, unlike CSS, mixes
+        // towards `transparent` as transparent BLACK, which greyed the paper.
+        g.addColorStop(0.6, glowFadeStop(m[0]));
+        g.addColorStop(1, glowFadeStop(m[0]));
         ctx.fillStyle=g;
         ctx.fillRect(0, 0, W, H/0.6);
         ctx.restore();
