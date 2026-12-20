@@ -678,8 +678,32 @@ describe('self-hosted server - storage', () => {
   test('a save and a delete each run as one transaction', () => {
     const src = readFileSync(join(ROOT, 'server.js'), 'utf8');
     assert.match(src, /const upsert = \(m\) => inTransaction\(/);
-    assert.match(src, /inTransaction\(\(\) => \{ Q\.del\.run\(id\); Q\.vDelAll\.run\(id\); \}\)/);
+    assert.match(src, /inTransaction\(\(\) => \{ const gone = [^\n]*Q\.del\.run\(id\); Q\.vDelAll\.run\(id\); pruneBlobs\(gone, ''\); \}\);/);
     assert.match(src, /db\.exec\('BEGIN IMMEDIATE'\)/);
+  });
+  test('an image in history is stored once, read back whole, and dropped with its last version', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const img = c => 'data:image/png;base64,' + c.repeat(8000);
+    const blobs = () => {
+      const db = new DatabaseSync(join(dir, 'test.db'), { readOnly: true });
+      try { return db.prepare('SELECT COUNT(*) AS n FROM version_blobs').get().n; } finally { db.close(); }
+    };
+    const save = (id, image, text) => json('PUT', '/api/maps/' + id, { id, title: 'B', nodes: { a: { id: 'a', text, image } } });
+    const before = blobs();
+    await save('blob1', img('A'), 'one');
+    await save('blob2', img('A'), 'one');
+    assert.equal(blobs(), before + 1, 'two maps share one copy');
+    await save('blob1', img('A'), 'two');
+    assert.equal(blobs(), before + 1, 'a text edit keeps it');
+    const [{ ts }] = await (await json('GET', '/api/maps/blob1/versions')).json();
+    const old = await (await json('GET', '/api/maps/blob1/versions/' + ts)).json();
+    assert.equal(old.nodes.a.image, img('A'), 'a version reads back with the image itself');
+    await save('blob1', img('B'), 'two');
+    assert.equal(blobs(), before + 2, 'the other map still uses the first image');
+    await json('DELETE', '/api/maps/blob1');
+    assert.equal(blobs(), before + 1);
+    await json('DELETE', '/api/maps/blob2');
+    assert.equal(blobs(), before, 'nothing is left behind');
   });
   test('a save still writes the map and its first version together', async () => {
     const { DatabaseSync } = await import('node:sqlite');
