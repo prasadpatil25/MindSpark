@@ -16039,13 +16039,17 @@ $('#hintClose').onclick=()=>$('#hint').style.display='none';
 // and a narrow-but-tall window both scale down correctly, not just one axis).
 // This is the DEFAULT and stays live - see maybeReapplyAutoScale() below - unless
 // the person picks a fixed percentage from the theme panel, which pins it.
-const UI_SCALE_RANGE = { minW:1265, maxW:2545, minH:570, maxH:1305, minS:0.8, maxS:1.25 };
+const UI_SCALE_RANGE = { minW:1265, maxW:2545, minH:570, maxH:1305, minS:0.8, maxS:1.0 };
 function autoScaleForViewport(w,h){
   const {minW,maxW,minH,maxH,minS,maxS}=UI_SCALE_RANGE;
   const clamp01=x=>Math.max(0,Math.min(1,x));
   const tw=clamp01((w-minW)/(maxW-minW)), th=clamp01((h-minH)/(maxH-minH));
   const t=Math.min(tw,th);   // the more cramped dimension decides
   return minS + t*(maxS-minS);
+}
+// The Auto button says what Auto comes to in this window.
+function autoScaleLabel(){
+  return 'Auto ('+Math.round(autoScaleForViewport(window.innerWidth, window.innerHeight)*100)+'%)';
 }
 function isUiScaleAuto(){
   const v=parseFloat(localStorage.getItem('mindspark:uiScale'));
@@ -16081,7 +16085,7 @@ function setUiScale(v){
 function setUiScaleAuto(){
   try{ localStorage.removeItem('mindspark:uiScale'); }catch(e){}
   applyUiScale(getUiScale());
-  toast('Interface scale: Auto ('+Math.round(getUiScale()*100)+'%)');
+  toast('Interface scale: '+autoScaleLabel());
 }
 // Keeps auto-scale genuinely responsive to the browser window instead of a
 // snapshot frozen at whichever size the page happened to load at. Only acts
@@ -19300,7 +19304,7 @@ $('#themeBtn').onclick=(e)=>{
     <div class="tp-section">
       <div class="tp-label">Display size <span class="tp-hint">scales the whole interface</span></div>
       <div class="tp-scale">
-        <button class="scale-opt${isUiScaleAuto()?' active':''}" data-scale="auto">Auto</button>
+        <button class="scale-opt${isUiScaleAuto()?' active':''}" data-scale="auto">${autoScaleLabel()}</button>
         ${[80,90,100,110,125,150,200].map(p=>`
           <button class="scale-opt${(!isUiScaleAuto() && p===Math.round(getUiScale()*100))?' active':''}" data-scale="${p}">${p}%</button>`).join('')}
       </div>
