@@ -1998,6 +1998,8 @@ function _markStage(){
   // value. Re-apply the two things that depend on it, once, now that it's fresh -
   // cheap since this only fires at gesture-settle, not per frame.
   if(typeof updateMinimapViewport==='function') updateMinimapViewport();
+  if(typeof _measureRulerInset==='function') _measureRulerInset();
+  if(typeof _syncScholarRuler==='function') _syncScholarRuler();
   if(typeof repositionNodeBar==='function' && typeof sel!=='undefined' && sel) repositionNodeBar();
 }
 // Keeps whatever map point is currently centred still centred after the stage's
@@ -2087,6 +2089,22 @@ const _zoomSliderEl=$('#zoomSlider'), _mmEl=$('#minimap'), _breadcrumbEl=$('#bre
 // step. Declared ahead of the first applyView() so a boot-time call never
 // reaches it in its temporal dead zone.
 let _panLayer=null, _panPeriod=0;
+// Research-Scholar page-position ruler. The DOM node is created outside
+// LOOK_FX (see _ensureScholarRuler) so LOOK_FX['research-scholar'] keeps its
+// one page-layer entry. State lives here; the geometry helpers below stay
+// pure so tests can load them without a browser.
+let _scholarRuler=null, _rulerEls=null, _rulerTicks=[], _rulerTickDocH=-1, _scholarBounds=null;
+let _rulerAlignKey='';
+let _rulerBranchBox=null, _rulerBranches=[], _rulerBranchInset={top:0, bottom:0};
+let _rulerMediaUnsub=[];
+const _rulerState={
+  vel:0, lastDocPos:null, lastT:0, mode:null, reduced:false,
+  hover:false, drag:false, dragStartY:0, dragMoved:0,
+  ghostActive:false, ghostY:0, zoomIntent:false, zoomTimer:0,
+  zoomP:0, prevPct:-1, prevDigits:[-1,-1,-1], readoutAbove:false,
+  raf:0, lastFrame:0, scrubY:null, syncTick:0, geo:null,
+  introStart:0, introDone:false
+};
 // How far to shift a layer whose pattern repeats every `period` px so it tracks
 // a pan of `y`: always in [0, period), so a layer one period taller than the
 // stage covers it at every offset.
@@ -2106,9 +2124,954 @@ function panLayerOffset(y, period, dpr){
 function _syncPanLayer(){
   if(_panLayer) _panLayer.style.transform='translate3d(0,'+panLayerOffset(view.y, _panPeriod, window.devicePixelRatio||1)+'px,0)';
 }
+/* ------------------------------------------------------------
+   Research-Scholar page-position ruler.
+
+   Ported from the website's right-edge ruler: a fixed 60px rail
+   with one tick per percent (labelled every fifth), a needle with
+   a rolling three-digit percentage, a bracket marking the visible
+   span, velocity-reactive tick stretch, a hover ghost line,
+   click-to-jump and pointer-drag scrubbing. The map pans instead
+   of scrolling, so the "document" is the vertical extent of the
+   visible nodes (the same bounds the minimap draws): 0% is the
+   viewport centre on the top of the map, 100% on the bottom, and
+   50% is the fit-view default.
+
+   The element is mounted outside LOOK_FX so LOOK_FX['research-scholar']
+   stays ['page-layer']. Geometry, velocity and tick maths are pure
+   helpers so tests can load them with loadFns(); the DOM code below
+   only applies their results.
+   ------------------------------------------------------------ */
+const SCHOLAR_RULER = {
+  railW: 60,
+  edgePad: 12,
+  minorPct: 1,
+  labelPct: 5,
+  minorAlpha: 0.4,
+  majorAlpha: 0.8,
+  labelAlpha: 0.5,
+  minorLen: 10,
+  majorLen: 20,
+  velRadius: 180,
+  velMax: 0.6,
+  needleFadePct: 3,
+  bracketAlpha: 0.1,
+  ghostAlpha: 1,
+  ghostThick: 3,
+  zoomLerp: 10,
+  zoomInDelay: 150,
+  zoomOutDelay: 150,
+  dragLerp: 0.18,
+  jumpDur: 1.25,
+  introDur: 1,
+  introStagger: 0.01,
+  branchGap: 20,
+  branchDock: 3
+};
+const SCHOLAR_RULER_MEDIA = '(pointer: fine) and (hover: hover) and (min-width: 1024px)';
+function clamp01(x){
+  return Math.max(0, Math.min(1, x));
+}
+// Rail geometry from the website: base is the top inset (below a 48px
+// header band), span is the usable rail height, and drift(p) shifts the
+// tick track so progress p stays under the needle.
+function rulerMap(vh, edgePad){
+  const base = 48 + edgePad;
+  const span = Math.max(1, vh - 48 - 2 * edgePad);
+  return {base, span, drift: (p) => base - p * (48 + 2 * edgePad)};
+}
+// Progress of the map viewport along the visible nodes' vertical bounds:
+// 0 when the viewport centre is on minY, 1 when on maxY, 0.5 when centred
+// on the content (the fit-view default). Unlike a scrollbar range this
+// stays meaningful when the whole map fits on screen.
+function rulerDocFraction(centreWorldY, minY, maxY){
+  return clamp01((centreWorldY - minY) / Math.max(1e-6, maxY - minY));
+}
+function rulerFractionToWorldY(f, minY, maxY){
+  return minY + clamp01(f) * (maxY - minY);
+}
+// view.y that puts worldY at the vertical centre of a stage of height stageH.
+function rulerViewYForWorldCentre(worldY, stageH, k){
+  const zoom = k > 0 ? k : 1;
+  return stageH / 2 - worldY * zoom;
+}
+// Rail y -> progress. Hover ghost, click jump, drag scrub and key steps all
+// read the rail through this.
+function rulerYToFraction(y, geom){
+  return clamp01((y - geom.base) / geom.span);
+}
+// Document-space y -> screen y in the tick track. The track is translated so
+// the tick at the current fraction (f * docH) lands right under the needle;
+// that one translation is equivalent to the website's `-scrollY + drift(f)`.
+function rulerTickY(docY, trackY){
+  return docY + trackY;
+}
+// Frame-rate independent velocity smoothing (same 6/s damping as the site).
+function rulerSmoothVelocity(prev, deltaPx, dtSec){
+  const dt = Math.max(0.001, Math.min(0.1, dtSec || 0.016));
+  const raw = deltaPx / dt;
+  return prev + (raw - prev) * (1 - Math.exp(-6 * dt));
+}
+// 0..1 stretch factor for a tick at tickDocY: only ticks within velRadius of
+// the needle react, strongest at the needle, scaled by pan speed (clamped at
+// 3000 px/s so a fling cannot blow the ticks up).
+function rulerTickStretch(tickDocY, needleDocY, velPxS, radius){
+  if(!(radius > 0)) return 0;
+  const d = Math.abs(tickDocY - needleDocY);
+  if(d >= radius) return 0;
+  const speed = clamp01(Math.abs(velPxS) / 3000);
+  const near = 1 - d / radius;
+  return speed * near * near;
+}
+// Tick line style for stretch factor r.
+function rulerTickStyle(r, baseAlpha, velMax){
+  return {
+    scaleX: 1 + velMax * r,
+    opacity: Math.min(1, baseAlpha + 0.6 * r)
+  };
+}
+function rulerNeedleOpacity(f, fadePct){
+  return clamp01(clamp01(f) / Math.max(0.001, fadePct / 100));
+}
+function rulerReadoutAbove(needleY, vh){
+  return needleY > vh - 26;
+}
+function rulerPercent(f){
+  return Math.round(100 * clamp01(f));
+}
+function rulerDigits(pct){
+  return String(Math.max(0, Math.min(100, Math.round(pct)))).padStart(3, '0');
+}
+// Visible-span bracket centred on the needle: the viewport covers vh/docH
+// of the document around fraction f, clamped to the rail.
+function rulerBracketRect(geom, f, docH, vh){
+  const d = Math.max(1, docH);
+  const h = Math.max(1, vh);
+  const height = Math.min(geom.span, (h / d) * geom.span);
+  const rawTop = geom.base + ((clamp01(f) * d - h / 2) / d) * geom.span;
+  const top = Math.max(geom.base, Math.min(geom.base + geom.span - height, rawTop));
+  return {top, height};
+}
+// Click-jump duration in ms: short hops scale down from jumpDur seconds.
+function rulerJumpMs(distPx, vh, jumpDur){
+  return jumpDur * (0.4 + 0.6 * Math.min(1, Math.abs(distPx) / Math.max(1, 2.5 * vh))) * 1000;
+}
+// The website's click-jump easing.
+function rulerEaseOutExpo(t){
+  return t >= 1 ? 1 : 1 - Math.pow(2, -10 * Math.max(0, t));
+}
+// Website mode logic: hidden on mobile user agents or without a fine hover
+// pointer, otherwise visible and reduced motion switches it to the static rail.
+function rulerModeFor(mobileUa, finePointer, reducedMotion){
+  if(mobileUa || !finePointer) return null;
+  return reducedMotion ? 'static' : 'full';
+}
+// All screen-space geometry for one camera state. Kept pure so pan
+// reactivity is testable without a DOM.
+function rulerGeometry(viewY, zoom, stageH, minY, maxY, edgePad){
+  const k = zoom > 0 ? zoom : 1;
+  const vh = Math.max(1, stageH);
+  const centreWorldY = (vh / 2 - viewY) / k;
+  const f = rulerDocFraction(centreWorldY, minY, maxY);
+  const docH = Math.max(1, (maxY - minY) * k);
+  const geom = rulerMap(vh, edgePad);
+  const needleY = geom.base + f * geom.span;
+  const trackY = needleY - f * docH;
+  const bracket = rulerBracketRect(geom, f, docH, vh);
+  return {vh, k, centreWorldY, f, docH, geom, needleY, trackY, bracket};
+}
+
+// The whole map is on screen top to bottom, so there is no position to show.
+// Judged by size, not by where the map is panned to: the rail would otherwise
+// blink in and out while a small map is dragged about.
+function rulerMapFits(docH, vh){
+  return docH <= vh;
+}
+// Spread labels that want to sit at the sorted positions `ys` so no two are
+// closer than `gap` and all stay within lo..hi. When there is no room for all
+// of them an even sample is kept and the rest come back as null.
+function rulerSpread(ys, lo, hi, gap){
+  const out = ys.map(() => null);
+  if(!ys.length || hi < lo) return out;
+  const room = Math.floor((hi - lo) / gap) + 1;
+  const n = Math.min(ys.length, room);
+  const keep = [];
+  for(let i = 0; i < n; i++) keep.push(n === 1 ? 0 : Math.round(i * (ys.length - 1) / (n - 1)));
+  let prev = lo - gap;
+  for(const i of keep){ out[i] = prev = Math.max(ys[i], prev + gap); }
+  let next = hi + gap;
+  for(let j = keep.length - 1; j >= 0; j--){ const i = keep[j]; out[i] = next = Math.min(out[i], next - gap); }
+  return out;
+}
+// Which branch names show while the rail is at rest: the ones on screen, plus
+// the nearest `dock` past each end, which wait at the edge as the website's
+// section names do. Returns a boolean per entry of `ys`.
+function rulerAtRest(ys, lo, hi, dock){
+  const above = ys.filter(y => y < lo).length;
+  const below = ys.filter(y => y > hi).length;
+  return ys.map((y, i) => i >= above - dock && i < ys.length - below + dock);
+}
+
+function _rulerClockNow(){
+  return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+}
+function _rulerMedia(query){
+  try{ return !!(window.matchMedia && window.matchMedia(query).matches); }catch(e){ return false; }
+}
+function _rulerReducedMotion(){ return _rulerMedia('(prefers-reduced-motion: reduce)'); }
+function _rulerMobileUa(){
+  try{ return /Android|iPhone|iPad|iPod|Mobile/i.test((typeof navigator !== 'undefined' && navigator.userAgent) || ''); }catch(e){ return false; }
+}
+// null hides the ruler; 'static' keeps it visible without motion or pointer
+// interaction; 'full' enables the intro ticks, zoom morph, ghost line, click
+// and drag.
+function _rulerMode(){
+  return rulerModeFor(_rulerMobileUa(), _rulerMedia(SCHOLAR_RULER_MEDIA), _rulerReducedMotion());
+}
+function _rulerStageHeight(){
+  try{
+    if(typeof _prevStage !== 'undefined' && _prevStage && _prevStage.h > 1) return _prevStage.h;
+    if(typeof _stageSize === 'function'){
+      const s = _stageSize();
+      if(s && s.h > 1) return s.h;
+    }
+  }catch(e){}
+  const z = (typeof _uiZ === 'function' ? _uiZ() : 1) || 1;
+  const h = (typeof window !== 'undefined' && (window.innerHeight || (document.documentElement && document.documentElement.clientHeight))) || 1;
+  return Math.max(1, h / z);
+}
+function _alignScholarRuler(root){
+  try{
+    let r = null;
+    if(typeof _prevStageRect !== 'undefined' && _prevStageRect && _prevStageRect.width > 1 && _prevStageRect.height > 1){
+      r = _prevStageRect;
+    }else if(typeof stage !== 'undefined' && stage && stage.getBoundingClientRect){
+      r = stage.getBoundingClientRect();
+    }
+    if(!r) return;
+    const z = (typeof _uiZ === 'function' ? _uiZ() : 1) || 1;
+    if(r.width > 1 && r.height > 1){
+      const top = r.top / z, height = r.height / z;
+      const key = top.toFixed(2) + '|' + height.toFixed(2);
+      if(key !== _rulerAlignKey){
+        _rulerAlignKey = key;
+        for(const el of [root, _rulerBranchBox]){
+          if(!el) continue;
+          el.style.top = top + 'px';
+          el.style.height = height + 'px';
+        }
+      }
+    }
+  }catch(e){}
+}
+
+function _resetScholarRulerState(){
+  const st = _rulerState;
+  st.vel = 0;
+  st.lastDocPos = null;
+  st.lastT = 0;
+  st.mode = null;
+  st.reduced = false;
+  st.hover = false;
+  st.drag = false;
+  st.dragStartY = 0;
+  st.dragMoved = 0;
+  st.ghostActive = false;
+  st.ghostY = 0;
+  st.zoomIntent = false;
+  st.zoomP = 0;
+  st.prevPct = -1;
+  st.prevDigits = [-1, -1, -1];
+  st.readoutAbove = false;
+  st.scrubY = null;
+  st.syncTick = 0;
+  st.introStart = 0;
+  st.introDone = false;
+  st.lastFrame = 0;
+}
+function _clearScholarPointer(){
+  const st = _rulerState;
+  if(st.zoomTimer){ clearTimeout(st.zoomTimer); st.zoomTimer = 0; }
+  st.hover = false;
+  st.drag = false;
+  st.dragStartY = 0;
+  st.dragMoved = 0;
+  st.ghostActive = false;
+  st.zoomIntent = false;
+  st.scrubY = null;
+}
+
+function _wireScholarRuler(root){
+  const fullMode = () => _rulerMode() === 'full';
+  const geomNow = () => (_rulerState.geo && _rulerState.geo.geom) ||
+    rulerMap(_rulerStageHeight(), SCHOLAR_RULER.edgePad);
+  const localY = (e) => {
+    const r = root.getBoundingClientRect();
+    const z = (typeof _uiZ === 'function' ? _uiZ() : 1) || 1;
+    return (e.clientY - r.top) / z;
+  };
+  const clampedY = (e) => {
+    const g = geomNow();
+    return Math.max(g.base, Math.min(g.base + g.span, localY(e)));
+  };
+  const scheduleZoomIntent = (on) => {
+    const st = _rulerState;
+    if(st.zoomTimer){ clearTimeout(st.zoomTimer); st.zoomTimer = 0; }
+    st.zoomTimer = setTimeout(() => {
+      st.zoomTimer = 0;
+      if(!fullMode()) return;
+      st.zoomIntent = !!on;
+      if(_scholarRuler) _wakeScholarRuler();
+    }, on ? SCHOLAR_RULER.zoomInDelay : SCHOLAR_RULER.zoomOutDelay);
+  };
+  const inside = (e) => {
+    if(!e) return false;
+    const r = root.getBoundingClientRect();
+    return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+  };
+
+  root.addEventListener('pointerenter', () => {
+    if(!fullMode()) return;
+    _rulerState.hover = true;
+    scheduleZoomIntent(true);
+    _wakeScholarRuler();
+  });
+  root.addEventListener('pointerleave', () => {
+    if(!fullMode()) return;
+    _rulerState.hover = false;
+    _setScholarGhost(false);
+    if(!_rulerState.drag) scheduleZoomIntent(false);
+    _wakeScholarRuler();
+  });
+  root.addEventListener('pointermove', (e) => {
+    if(!fullMode()) return;
+    const st = _rulerState;
+    const y = clampedY(e);
+    st.hover = true;
+    _setScholarGhost(true, y);
+    if(st.drag){
+      st.dragMoved = Math.max(st.dragMoved, Math.abs(e.clientY - st.dragStartY));
+      _rulerScrubTo(rulerYToFraction(y, geomNow()));
+    }else{
+      _applyScholarRulerFrame();
+    }
+  });
+  root.addEventListener('pointerdown', (e) => {
+    if(!fullMode()) return;
+    if(e.button != null && e.button !== 0) return;
+    e.preventDefault();
+    const st = _rulerState;
+    st.drag = true;
+    st.dragStartY = e.clientY;
+    st.dragMoved = 0;
+    st.scrubY = null;
+    try{ if(root.setPointerCapture) root.setPointerCapture(e.pointerId); }catch(_){}
+    _wakeScholarRuler();
+  });
+  const endDrag = (e, cancelled) => {
+    const st = _rulerState;
+    if(!st.drag) return;
+    st.drag = false;
+    try{
+      if(e && e.pointerId != null && root.hasPointerCapture && root.hasPointerCapture(e.pointerId)) root.releasePointerCapture(e.pointerId);
+    }catch(_){}
+    if(!cancelled && e && st.dragMoved <= 4 && fullMode()){
+      _rulerState.scrubY = null;
+      _rulerJumpTo(rulerYToFraction(clampedY(e), geomNow()));
+    }else if(!cancelled && st.dragMoved > 4 && st.scrubY == null){
+      saveMapView();
+    }
+    if(cancelled || !inside(e)){
+      st.hover = false;
+      st.ghostActive = false;
+      _setScholarGhost(false);
+      scheduleZoomIntent(false);
+    }
+    _wakeScholarRuler();
+  };
+  // Crossing from the rail onto a name must hold the rail open: closing it would
+  // slide the name out from under the pointer on its way to a click.
+  _rulerBranchBox.addEventListener('pointerover', () => {
+    const st = _rulerState;
+    if(st.zoomTimer){ clearTimeout(st.zoomTimer); st.zoomTimer = 0; }
+  });
+  _rulerBranchBox.addEventListener('pointerout', () => { if(!_rulerState.hover && !_rulerState.drag) scheduleZoomIntent(false); });
+  wireNodeButtons(_rulerBranchBox);
+  // Tabbing in opens the rail, which brings every name within reach of Tab.
+  for(const el of [root, _rulerBranchBox]){
+    el.addEventListener('focusin', (e) => { if(e.target.matches(':focus-visible')) scheduleZoomIntent(true); });
+    el.addEventListener('focusout', () => { if(!_rulerState.hover && !_rulerState.drag) scheduleZoomIntent(false); });
+  }
+  root.addEventListener('pointerup', (e) => endDrag(e, false));
+  root.addEventListener('pointercancel', (e) => endDrag(e, true));
+  root.addEventListener('keydown', (e) => {
+    if(!_scholarRuler || isComposingKey(e)) return;
+    if(e.key === 'Tab'){ e.stopPropagation(); return; }   // on to the next control, not a new child topic
+    const g = _rulerState.geo;
+    const cur = g ? g.f : 0.5;
+    let f = null;
+    if(e.key === 'ArrowUp' || e.key === 'ArrowLeft') f = clamp01(cur - 0.01);
+    else if(e.key === 'ArrowDown' || e.key === 'ArrowRight') f = clamp01(cur + 0.01);
+    else if(e.key === 'PageUp') f = clamp01(cur - 0.1);
+    else if(e.key === 'PageDown') f = clamp01(cur + 0.1);
+    else if(e.key === 'Home') f = 0;
+    else if(e.key === 'End') f = 1;
+    if(f == null) return;
+    e.preventDefault();
+    e.stopPropagation();   // or the canvas shortcuts move the selection as well
+    _rulerSetToFraction(f);
+  });
+  // Both sit over the stage but outside it, so its wheel zoom is wired here too.
+  for(const el of [root, _rulerBranchBox]) el.addEventListener('wheel', canvasWheel, {passive:false});
+}
+
+function _ensureScholarRuler(){
+  if(_scholarRuler) return;
+  const root = document.createElement('div');
+  root.id = 'scholar-ruler';
+  root.className = 'scholar-ruler';
+  root.tabIndex = 0;
+  root.setAttribute('role', 'scrollbar');
+  root.setAttribute('aria-controls', 'viewport');
+  root.setAttribute('aria-orientation', 'vertical');
+  root.setAttribute('aria-valuemin', '0');
+  root.setAttribute('aria-valuemax', '100');
+  root.setAttribute('aria-valuenow', '0');
+  root.setAttribute('aria-label', 'Page position');
+  const digitSpans = '0123456789'.split('').map(d => `<span>${d}</span>`).join('');
+  const cols = [0, 1, 2].map(() => `<span class="scholar-digit-col">${digitSpans}</span>`).join('');
+  root.innerHTML =
+    '<div class="scholar-frost" aria-hidden="true"></div>' +
+    '<div class="scholar-track" aria-hidden="true"></div>' +
+    '<div class="scholar-bracket" aria-hidden="true">' +
+      '<span class="scholar-bracket-fill"></span>' +
+      '<span class="scholar-bracket-edge scholar-bracket-top"></span>' +
+      '<span class="scholar-bracket-edge scholar-bracket-bottom"></span>' +
+    '</div>' +
+    '<div class="scholar-needle" aria-hidden="true">' +
+      '<span class="scholar-needle-line"></span>' +
+      '<span class="scholar-readout"><span class="scholar-digits">' + cols + '</span><span class="scholar-pct">%</span></span>' +
+    '</div>' +
+    '<div class="scholar-ghost" aria-hidden="true"><span class="scholar-ghost-line"></span></div>';
+  document.body.appendChild(root);
+  _scholarRuler = root;
+  _rulerTicks = [];
+  _rulerTickDocH = -1;
+  const track = root.querySelector('.scholar-track');
+  // Branch names are real buttons, and a scrollbar's children are invisible to
+  // assistive tech, so they live beside the rail rather than inside it.
+  _rulerBranchBox = document.createElement('nav');
+  _rulerBranchBox.className = 'scholar-branches';
+  _rulerBranchBox.setAttribute('aria-label', 'Main branches');
+  document.body.appendChild(_rulerBranchBox);
+  for(let raw = 0; raw <= 100 + 1e-6; raw += SCHOLAR_RULER.minorPct){
+    const pct = Math.round(100 * raw) / 100;
+    const major = Math.abs(pct % SCHOLAR_RULER.labelPct) < 1e-6;
+    const alpha = major ? SCHOLAR_RULER.majorAlpha : SCHOLAR_RULER.minorAlpha;
+    const tick = document.createElement('div');
+    tick.className = 'scholar-tick' + (major ? ' major' : '');
+    const line = document.createElement('span');
+    line.className = 'scholar-tick-line' + (major ? ' major' : '');
+    line.style.opacity = String(alpha);
+    tick.appendChild(line);
+    let label = null;
+    if(major){
+      label = document.createElement('span');
+      label.className = 'scholar-tick-label';
+      label.textContent = String(pct);
+      label.style.opacity = String(SCHOLAR_RULER.labelAlpha);
+      tick.appendChild(label);
+    }
+    track.appendChild(tick);
+    _rulerTicks.push({
+      pct, major, el: tick, lineEl: line, labelEl: label,
+      docY: 0, alpha, stretched: false, zoomWrote: false
+    });
+  }
+  const fill = root.querySelector('.scholar-bracket-fill');
+  if(fill) fill.style.opacity = String(SCHOLAR_RULER.bracketAlpha);
+  _rulerEls = {
+    track,
+    needle: root.querySelector('.scholar-needle'),
+    readout: root.querySelector('.scholar-readout'),
+    bracket: root.querySelector('.scholar-bracket'),
+    ghost: root.querySelector('.scholar-ghost'),
+    digitCols: Array.from(root.querySelectorAll('.scholar-digit-col'))
+  };
+  _rulerAlignKey='';
+  _resetScholarRulerState();
+  _rulerState.geo = null;
+  _rulerMediaUnsub = [];
+  if(typeof window !== 'undefined' && window.matchMedia){
+    for(const q of [SCHOLAR_RULER_MEDIA, '(prefers-reduced-motion: reduce)']){
+      try{
+        const mq = window.matchMedia(q);
+        const onChange = () => { if(_scholarRuler) _syncScholarRuler(); };
+        if(mq.addEventListener){ mq.addEventListener('change', onChange); _rulerMediaUnsub.push(() => mq.removeEventListener('change', onChange)); }
+        else if(mq.addListener){ mq.addListener(onChange); _rulerMediaUnsub.push(() => mq.removeListener(onChange)); }
+      }catch(e){}
+    }
+  }
+  _wireScholarRuler(root);
+}
+
+function _destroyScholarRuler(){
+  _stopScholarRulerAnim();
+  _clearScholarPointer();
+  for(const off of _rulerMediaUnsub){ try{ off(); }catch(e){} }
+  _rulerMediaUnsub = [];
+  if(_scholarRuler) _scholarRuler.remove();
+  if(_rulerBranchBox) _rulerBranchBox.remove();
+  _rulerBranchBox = null;
+  _rulerBranches = [];
+  _scholarRuler = null;
+  _rulerEls = null;
+  _rulerTicks = [];
+  _rulerTickDocH = -1;
+  _rulerAlignKey = '';
+  _rulerState.geo = null;
+  _rulerState.prevPct = -1;
+  _rulerState.prevDigits = [-1, -1, -1];
+  _rulerState.readoutAbove = false;
+  _resetScholarRulerState();
+}
+
+function _showScholarRuler(){
+  for(const el of [_scholarRuler, _rulerBranchBox]) if(el) el.classList.add('is-visible');
+}
+function _hideScholarRuler(){
+  for(const el of [_scholarRuler, _rulerBranchBox]) if(el) el.classList.remove('is-visible');
+}
+
+// Called from applyLook(): mount while research-scholar is active, tear down
+// when another look takes over so no fixed overlay or pointer handler leaks.
+function _syncScholarRulerLook(){
+  const look = document.documentElement.getAttribute('data-look') || 'office';
+  if(look !== 'research-scholar'){ _destroyScholarRuler(); return; }
+  _ensureScholarRuler();
+  _syncRulerBranches();
+  _syncScholarRuler();
+}
+
+function nodeFirstLine(n){
+  return (nodeTextPlain(n.text || '').split('\n').find(t => t.trim()) || '(untitled)').trim();
+}
+// Bring `box` in step with `list`, one button per node ({id, text, name, cls}).
+// Buttons are kept by node id, never rebuilt wholesale: this can run between a
+// press and its release (the press blurs a node editor, which renders), and
+// replacing the pressed button would swallow the click. Returns `list` with
+// each entry's `el`.
+function syncNodeButtons(box, prev, list){
+  const old = new Map(prev.map(b => [b.id, b.el]));
+  const focused = box.contains(document.activeElement) ? document.activeElement : null;
+  const out = list.map((b, i) => {
+    let el = old.get(b.id);
+    if(el) old.delete(b.id);
+    else{
+      el = document.createElement('button');
+      el.type = 'button';
+      el.dataset.id = b.id;
+    }
+    if(el.className !== b.cls) el.className = b.cls;
+    if(el.textContent !== b.text) el.textContent = b.text;
+    if(el.title !== b.name) el.title = b.name;
+    if(box.children[i] !== el) box.insertBefore(el, box.children[i] || null);
+    return {...b, el};
+  });
+  for(const el of old.values()) el.remove();
+  if(focused && focused.isConnected && document.activeElement !== focused) focused.focus();
+  return out;
+}
+// A box of such buttons over the canvas: a click glides to the node, and the
+// keys that work a button stay with it. Enter would otherwise add a sibling
+// topic and Space fold the selected one, each cancelling the button's click.
+function wireNodeButtons(box){
+  box.addEventListener('click', (e) => {
+    const el = e.target.closest('button');
+    if(el) glideToNode(el.dataset.id);
+  });
+  box.addEventListener('keydown', (e) => {
+    if(isComposingKey(e)) return;
+    if(e.key === 'Enter' || e.key === ' ' || e.key === 'Tab') e.stopPropagation();
+  });
+}
+
+// The root's visible children, top to bottom, as buttons beside the rail. Runs
+// after every render.
+function _syncRulerBranches(){
+  const box = _rulerBranchBox;
+  if(!box) return;
+  let list = [];
+  if(map && map.nodes[map.rootId] && !map.nodes[map.rootId].collapsed){
+    list = childrenOf(map.rootId).map(id => {
+      const n = map.nodes[id];
+      return {id, y: n.y + (n.h || 40) / 2, name: nodeFirstLine(n)};
+    }).sort((a, b) => a.y - b.y);
+  }
+  _rulerBranches = syncNodeButtons(box, _rulerBranches, list.map(b => ({...b, text: b.name, cls: 'scholar-branch'})));
+  _measureRulerInset();
+}
+// The floating layouts park toolbars, the minimap or the hint over the rail's
+// column. Keep the names clear of whichever of them is there. Measured when the
+// map or the stage changes, never per frame: it forces a layout.
+function _measureRulerInset(){
+  const box = _rulerBranchBox;
+  if(!box || !_rulerBranches.length) return;
+  const b = box.getBoundingClientRect();
+  if(!(b.width > 1)) return;
+  const z = (typeof _uiZ === 'function' ? _uiZ() : 1) || 1;
+  const inset = {top: 0, bottom: 0};
+  for(const s of ['.topbar', '.rail-float', '.zoom-row', '#overview', '#hint']){
+    const el = document.querySelector(s);
+    if(!el) continue;
+    const r = el.getBoundingClientRect();
+    if(!(r.width > 1) || r.right <= b.left || r.bottom <= b.top || r.top >= b.bottom) continue;
+    if((r.top + r.bottom) / 2 < (b.top + b.bottom) / 2) inset.top = Math.max(inset.top, (r.bottom - b.top) / z);
+    else inset.bottom = Math.max(inset.bottom, (b.bottom - r.top) / z);
+  }
+  _rulerBranchInset = inset;
+}
+function _placeRulerBranches(g, L){
+  const list = _rulerBranches, b = _scholarBounds;
+  if(!list.length || !b) return;
+  const {geom, vh, docH, trackY} = g;
+  const gap = SCHOLAR_RULER.branchGap;
+  const lo = Math.max(geom.base, _rulerBranchInset.top + gap);
+  const hi = Math.min(geom.base + geom.span, vh - _rulerBranchInset.bottom - gap);
+  const fr = list.map(n => rulerDocFraction(n.y, b.minY, b.maxY));
+  // At rest a name rides with the ticks; with the rail opened out it stands at
+  // the branch's own percentage.
+  const travel = fr.map(f => rulerTickY(f * docH, trackY));
+  const shown = rulerAtRest(travel, lo, hi, SCHOLAR_RULER.branchDock);
+  const at = [];
+  shown.forEach((on, i) => { if(on) at.push(i); });
+  const restAt = rulerSpread(at.map(i => travel[i]), lo, hi, gap);
+  const rest = list.map(() => null);
+  at.forEach((i, j) => { rest[i] = restAt[j]; });
+  const open = rulerSpread(fr.map(f => geom.base + f * geom.span), lo, hi, gap);
+  list.forEach((n, i) => {
+    const a = rest[i], o = open[i];
+    const from = a != null ? a : (o != null ? o : 0), to = o != null ? o : from;
+    const alpha = (a != null ? 1 - L : 0) + (o != null ? L : 0);
+    n.el.style.transform = `translate3d(0, ${from + (to - from) * L}px, 0) translateY(-50%)`;
+    n.el.style.opacity = String(alpha);
+    n.el.style.visibility = alpha > 0.05 ? 'visible' : 'hidden';   // a faded name is not a click or Tab target
+  });
+}
+function glideToNode(id){
+  const n = map && map.nodes[id];
+  if(!n) return;
+  _rulerState.scrubY = null;
+  select(id, false);
+  const {w: SW, h: SH} = _stageSize();
+  const x = SW / 2 - (n.x + (n.w || 120) / 2) * view.k;
+  const y = rulerViewYForWorldCentre(n.y + (n.h || 40) / 2, SH, view.k);
+  animateViewTo({x, y, k: view.k}, rulerJumpMs(y - view.y, SH, SCHOLAR_RULER.jumpDur), saveMapView, rulerEaseOutExpo);
+}
+
+function _placeScholarTicks(docH){
+  for(const t of _rulerTicks){
+    t.docY = (t.pct / 100) * docH;
+    t.el.style.top = t.docY + 'px';
+  }
+}
+
+function _rulerViewYForFraction(f){
+  const b = _scholarBounds;
+  if(!b) return null;
+  const worldY = rulerFractionToWorldY(f, b.minY, b.maxY);
+  const y = rulerViewYForWorldCentre(worldY, _rulerStageHeight(), view.k || 1);
+  return isFinite(y) ? y : null;
+}
+function _rulerScrubTo(f){
+  const y = _rulerViewYForFraction(f);
+  if(y == null || !isFinite(y)) return;
+  cancelAnimationFrame(_viewAnimRAF);
+  _rulerState.scrubY = y;
+  _wakeScholarRuler();
+}
+function _rulerSetToFraction(f){
+  const y = _rulerViewYForFraction(f);
+  if(y == null || !isFinite(y)) return;
+  cancelAnimationFrame(_viewAnimRAF);
+  _rulerState.scrubY = null;
+  view.y = y;
+  applyView();
+  saveMapView();
+}
+function _rulerJumpTo(f){
+  const y = _rulerViewYForFraction(f);
+  if(y == null || !isFinite(y)) return;
+  const g = _rulerState.geo;
+  const vh = g ? g.vh : _rulerStageHeight();
+  _rulerState.scrubY = null;
+  animateViewTo({x: view.x, y, k: view.k}, rulerJumpMs(y - view.y, vh, SCHOLAR_RULER.jumpDur), saveMapView, rulerEaseOutExpo);
+}
+
+function _setScholarGhost(active, y){
+  const els = _rulerEls;
+  if(!els || !els.ghost) return;
+  const st = _rulerState;
+  st.ghostActive = !!active && st.mode === 'full';
+  if(active && y != null) st.ghostY = y;
+  if(st.ghostActive){
+    els.ghost.style.transform = `translate3d(0, ${st.ghostY}px, 0)`;
+    els.ghost.style.opacity = String(SCHOLAR_RULER.ghostAlpha * (0.2 + 0.8 * st.zoomP));
+  }else{
+    els.ghost.style.opacity = '0';
+  }
+}
+
+function _wakeScholarRuler(){
+  const st = _rulerState;
+  if(st.raf || !_scholarRuler) return;
+  st.raf = requestAnimationFrame(_rulerFrameScholar);
+}
+function _stopScholarRulerAnim(){
+  const st = _rulerState;
+  if(st.raf){ cancelAnimationFrame(st.raf); st.raf = 0; }
+  st.lastFrame = 0;
+}
+
+function _applyScholarRulerFrame(nowArg){
+  const st = _rulerState;
+  const g = st.geo;
+  const els = _rulerEls;
+  if(!g || !els) return;
+  const {geom, docH, f, vh, trackY} = g;
+  const full = st.mode === 'full';
+  const L = full ? st.zoomP : 0;
+  _placeRulerBranches(g, L);
+  if(els.bracket){
+    const br = rulerBracketRect(geom, f, docH, vh);
+    els.bracket.style.transform = `translate3d(0, ${br.top}px, 0)`;
+    els.bracket.style.height = br.height + 'px';
+    els.bracket.style.opacity = String(L);
+  }
+  if(els.ghost){
+    if(full && st.ghostActive){
+      els.ghost.style.transform = `translate3d(0, ${st.ghostY}px, 0)`;
+      els.ghost.style.opacity = String(SCHOLAR_RULER.ghostAlpha * (0.2 + 0.8 * L));
+    }else{
+      els.ghost.style.opacity = '0';
+    }
+  }
+  const now = nowArg != null ? nowArg : _rulerClockNow();
+  const introActive = full && !st.introDone && st.introStart > 0;
+  const introDur = SCHOLAR_RULER.introDur * 1000;
+  const introStagger = SCHOLAR_RULER.introStagger * 1000;
+  const elapsed = introActive ? Math.max(0, now - st.introStart) : 0;
+  let introAllDone = true;
+  const needleDocY = f * docH;
+  const vel = full && st.introDone ? st.vel : 0;
+  for(let i = 0; i < _rulerTicks.length; i++){
+    const t = _rulerTicks[i];
+    const screenY = rulerTickY(t.docY, trackY);
+    if(full){
+      if(L > 0 || t.zoomWrote){
+        const railY = geom.base + (t.pct / 100) * geom.span;
+        t.el.style.transform = L > 0
+          ? `translate3d(0, ${L * (railY - screenY)}px, 0)`
+          : '';
+        t.zoomWrote = L > 0;
+      }
+    }else if(t.zoomWrote){
+      t.el.style.transform = '';
+      t.zoomWrote = false;
+    }
+    if(introActive){
+      const p = clamp01(introDur > 0 ? (elapsed - i * introStagger) / introDur : 1);
+      const e = 1 - Math.pow(1 - p, 3);
+      t.lineEl.style.transform = `scaleX(${e})`;
+      t.lineEl.style.opacity = String(t.alpha * e);
+      t.stretched = true;
+      if(p < 1) introAllDone = false;
+    }else if(full && st.introDone){
+      const r = rulerTickStretch(t.docY, needleDocY, vel, SCHOLAR_RULER.velRadius);
+      if(r > 0.0001){
+        const style = rulerTickStyle(r, t.alpha, SCHOLAR_RULER.velMax);
+        t.lineEl.style.transform = `scaleX(${style.scaleX})`;
+        t.lineEl.style.opacity = String(style.opacity);
+        t.stretched = true;
+      }else if(t.stretched){
+        t.lineEl.style.transform = 'scaleX(1)';
+        t.lineEl.style.opacity = String(t.alpha);
+        t.stretched = false;
+      }
+    }else if(t.stretched){
+      t.lineEl.style.transform = 'scaleX(1)';
+      t.lineEl.style.opacity = String(t.alpha);
+      t.stretched = false;
+    }
+  }
+  if(introActive && introAllDone) st.introDone = true;
+}
+
+function _rulerChaseScrub(dt){
+  const st = _rulerState;
+  if(st.scrubY == null) return false;
+  const ease = 1 - Math.pow(1 - SCHOLAR_RULER.dragLerp, Math.min(3, dt * 60));
+  const diff = st.scrubY - view.y;
+  if(Math.abs(diff) < 0.25){
+    view.y = st.scrubY;
+    st.scrubY = null;
+    applyView();
+    if(!st.drag) saveMapView();
+    return false;
+  }
+  view.y += diff * ease;
+  applyView();
+  return true;
+}
+
+function _rulerFrameScholar(now){
+  const st = _rulerState;
+  st.raf = 0;
+  if(!_scholarRuler || st.mode !== 'full' || !st.geo){
+    st.lastFrame = 0;
+    return;
+  }
+  const prev = st.lastFrame || now;
+  const dt = Math.max(0.001, Math.min(0.1, (now - prev) / 1000));
+  st.lastFrame = now;
+  const target = (st.zoomIntent || st.drag) ? 1 : 0;
+  if(st.reduced){
+    st.vel = 0;
+    st.zoomP = 0;
+    _applyScholarRulerFrame(now);
+    st.lastFrame = 0;
+    return;
+  }
+  const syncBefore = st.syncTick || 0;
+  _rulerChaseScrub(dt);
+  if((st.syncTick || 0) === syncBefore){
+    st.vel *= Math.exp(-6 * dt);
+    if(Math.abs(st.vel) < 0.5) st.vel = 0;
+  }
+  st.zoomP += (target - st.zoomP) * (1 - Math.exp(-SCHOLAR_RULER.zoomLerp * dt));
+  if(target === 0 && st.zoomP < 5e-4) st.zoomP = 0;
+  if(target === 1 && st.zoomP > 0.9995) st.zoomP = 1;
+  _applyScholarRulerFrame(now);
+  const introActive = !st.introDone && st.introStart > 0;
+  if(introActive || st.vel !== 0 || st.zoomP !== target || st.scrubY != null) _wakeScholarRuler();
+  else st.lastFrame = 0;
+}
+
+function _syncScholarRuler(){
+  const root = _scholarRuler;
+  if(!root) return;
+  const st = _rulerState;
+  const mode = _rulerMode();
+  const now = _rulerClockNow();
+  const b = _scholarBounds;
+  const vh = _rulerStageHeight();
+  if(!mode || !map || !b || !(b.maxY > b.minY) || rulerMapFits((b.maxY - b.minY) * view.k, vh)){
+    _hideScholarRuler();
+    _clearScholarPointer();
+    st.mode = null;
+    st.reduced = false;
+    st.vel = 0;
+    st.zoomP = 0;
+    st.lastDocPos = null;
+    st.lastT = 0;
+    st.introStart = 0;
+    st.introDone = false;
+    _applyScholarRulerFrame(now);
+    _stopScholarRulerAnim();
+    return;
+  }
+  const appearing = !root.classList.contains('is-visible');
+  _showScholarRuler();
+  _alignScholarRuler(root);
+  if(appearing) _measureRulerInset();   // nothing to measure against while it was hidden
+  const geo = rulerGeometry(view.y, view.k, vh, b.minY, b.maxY, SCHOLAR_RULER.edgePad);
+  const {f, docH, geom, needleY, trackY} = geo;
+  const els = _rulerEls;
+  const reduced = mode === 'static';
+  if(st.mode !== mode){
+    if(reduced) _clearScholarPointer();
+    st.mode = mode;
+    st.reduced = reduced;
+    st.lastDocPos = null;
+    st.vel = 0;
+    if(reduced){
+      st.introStart = 0;
+      st.introDone = true;
+    }else{
+      st.introStart = now;
+      st.introDone = false;
+    }
+  }else{
+    st.reduced = reduced;
+    if(mode === 'full' && !st.introDone && !st.introStart) st.introStart = now;
+  }
+  const dt = st.lastT ? Math.max(0.001, Math.min(0.1, (now - st.lastT) / 1000)) : 0.016;
+  const docPos = f * docH;
+  if(reduced){
+    st.vel = 0;
+    st.lastDocPos = null;
+  }else{
+    if(st.lastDocPos != null){
+      const delta = docPos - st.lastDocPos;
+      if(Math.abs(delta) > 0.0001) st.vel = rulerSmoothVelocity(st.vel, delta, dt);
+    }
+    st.lastDocPos = docPos;
+  }
+  st.lastT = now;
+  st.syncTick = (st.syncTick || 0) + 1;
+  st.geo = {vh, docH, f, needleY, geom, trackY, reduced};
+  if(els && els.track){
+    els.track.style.height = docH + 'px';
+    els.track.style.transform = `translate3d(0, ${trackY}px, 0)`;
+  }
+  if(_rulerTickDocH !== docH){
+    _rulerTickDocH = docH;
+    _placeScholarTicks(docH);
+  }
+  if(els && els.needle){
+    els.needle.style.transform = `translate3d(0, ${needleY}px, 0)`;
+    els.needle.style.opacity = String(rulerNeedleOpacity(f, SCHOLAR_RULER.needleFadePct));
+  }
+  if(els && els.readout){
+    const above = rulerReadoutAbove(needleY, vh);
+    if(above !== st.readoutAbove){
+      st.readoutAbove = above;
+      els.readout.style.top = above ? '-14px' : '4px';
+    }
+  }
+  const pct = rulerPercent(f);
+  if(pct !== st.prevPct){
+    st.prevPct = pct;
+    root.setAttribute('aria-valuenow', String(pct));
+    const digits = rulerDigits(pct);
+    if(els && els.digitCols){
+      for(let i = 0; i < 3; i++){
+        const d = digits.charCodeAt(i) - 48;
+        if(st.prevDigits[i] === d) continue;
+        st.prevDigits[i] = d;
+        const col = els.digitCols[i];
+        if(col) col.style.transform = `translateY(${-d}em)`;
+      }
+    }
+  }
+  if(reduced){
+    st.zoomP = 0;
+    st.ghostActive = false;
+    _applyScholarRulerFrame(now);
+    _stopScholarRulerAnim();
+  }else{
+    _applyScholarRulerFrame(now);
+    const target = (st.zoomIntent || st.drag) ? 1 : 0;
+    const introActive = !st.introDone && st.introStart > 0;
+    if(introActive || st.vel !== 0 || st.zoomP !== target || st.scrubY != null) _wakeScholarRuler();
+  }
+}
+
+
 function applyView(){
   viewport.style.transform=`translate(${view.x}px,${view.y}px) scale(${view.k})`;
   _syncPanLayer();
+  _syncScholarRuler();
   if(zoomVal) zoomVal.textContent=Math.round(view.k*100)+'%';
   if(_zoomSliderEl) _zoomSliderEl.value=Math.round(Math.min(300,Math.max(10,view.k*100)));
   // Keep the (in-viewport) node toolbar at a constant on-screen size AND a
@@ -7739,6 +8702,7 @@ stage.addEventListener('mousedown',e=>{
   } else {
     if(reparentMode){ reparentMode=false; hideBulkBar(); updateMultiSelUI(); }
     if(linkMode) cancelLinkMode();
+    stopViewAnim();
     panning=true; panStart={x:e.clientX,y:e.clientY,vx:view.x,vy:view.y};
     if(sel){
       sel=null;
@@ -7854,6 +8818,7 @@ stage.addEventListener('touchstart', e=>{
     const a=e.touches[0], b=e.touches[1];
     const dx=b.clientX-a.clientX, dy=b.clientY-a.clientY;
     pinch={ d0:Math.hypot(dx,dy), k0:view.k, cx:(a.clientX+b.clientX)/2, cy:(a.clientY+b.clientY)/2 };
+    stopViewAnim();
     dragNode=null; panning=false; resizing=null;
     e.preventDefault();
     return;
@@ -7878,6 +8843,7 @@ stage.addEventListener('touchstart', e=>{
     dragStart={ mx:t.clientX, my:t.clientY, root:id, subtree:null };
   } else {
     dragNode=null;                       // drop any stale drag state from an interrupted gesture
+    stopViewAnim();
     panning=true; panStart={x:t.clientX,y:t.clientY,vx:view.x,vy:view.y};
     if(sel){ sel=null; document.querySelectorAll('.node.sel').forEach(n=>n.classList.remove('sel')); $('#nodebar')?.remove(); }
   }
@@ -7957,8 +8923,9 @@ stage.addEventListener('touchend', e=>{
   else { lastTap=now; lastTapId=id; }
 });
 
-stage.addEventListener('wheel',e=>{
+function canvasWheel(e){
   e.preventDefault();
+  stopViewAnim();
   const p=_stagePoint(e.clientX, e.clientY);
   const px=p.x, py=p.y;
   const old=view.k;
@@ -7968,7 +8935,8 @@ stage.addEventListener('wheel',e=>{
   const k=Math.min(3,Math.max(.1, view.k*Math.exp(-Math.max(-300,Math.min(300,dy))*0.00113)));
   view.x=px-(px-view.x)*(k/old); view.y=py-(py-view.y)*(k/old); view.k=k; userZoom=k;
   applyView(); saveMapView();
-},{passive:false});
+}
+stage.addEventListener('wheel',canvasWheel,{passive:false});
 
 function zoom(f){ const {w,h}=_stageSize();const px=w/2,py=h/2;const old=view.k;
   const k=Math.min(3,Math.max(.1,view.k*f));
@@ -8021,9 +8989,17 @@ function fit(){
 // instant fit()/recenter() snap would read as a jarring jump right after something else (like
 // the Markdown pane's own CSS width transition) already animated smoothly. Same easing curve
 // family as the pane's `cubic-bezier(.4,0,.2,1)` transition, so the two motions read as one
-// continuous, cohesive movement rather than "slide, then snap".
+// continuous, cohesive movement rather than "slide, then snap". The optional fourth argument
+// supplies a custom easing function (the research-scholar ruler click jump uses the website's
+// ease-out expo).
 let _viewAnimRAF=0;
-function animateViewTo(target, duration, onDone){
+// The user took hold of the canvas: whatever is still gliding (a tween, or the
+// ruler's drag catching up) must let go, or its next frame undoes their move.
+function stopViewAnim(){
+  cancelAnimationFrame(_viewAnimRAF);
+  _rulerState.scrubY=null;
+}
+function animateViewTo(target, duration, onDone, easeFn){
   if(!target) return;
   cancelAnimationFrame(_viewAnimRAF);
   if(typeof window!=='undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches){
@@ -8031,7 +9007,7 @@ function animateViewTo(target, duration, onDone){
   }
   const start={x:view.x, y:view.y, k:view.k};
   const t0=(typeof performance!=='undefined' ? performance.now() : Date.now());
-  const ease=p=>1-Math.pow(1-p,3);   // ease-out cubic
+  const ease=typeof easeFn==='function' ? easeFn : (p=>1-Math.pow(1-p,3));   // ease-out cubic by default
   const step=(now)=>{
     const p=Math.min(1, (now-t0)/duration);
     const e=ease(p);
@@ -8448,10 +9424,10 @@ function centreOn(id){
 const MM_W=168, MM_H=120;
 function updateMinimap(){
   const mm=_mmEl; if(!mm) return;
-  if(!map){ mm.innerHTML=''; mm._t=null; mm.style.display='none'; mm._prevRects=''; return; }
+  if(!map){ mm.innerHTML=''; mm._t=null; mm.style.display='none'; mm._prevRects=''; _scholarBounds=null; _syncScholarRuler(); return; }
   const hidden=hiddenSet();
   const ids=Object.keys(map.nodes).filter(id=>!hidden.has(id));
-  if(!ids.length){ mm.innerHTML=''; mm._t=null; mm.style.display='none'; mm._prevRects=''; return; }
+  if(!ids.length){ mm.innerHTML=''; mm._t=null; mm.style.display='none'; mm._prevRects=''; _scholarBounds=null; _syncScholarRuler(); return; }
   mm.style.display='';
   const zd=withChildIndex(zebraDepth);   // zebra tint levels, mirrors the on-canvas striping
   let minx=Infinity,miny=Infinity,maxx=-Infinity,maxy=-Infinity;
@@ -8460,6 +9436,8 @@ function updateMinimap(){
     maxx=Math.max(maxx,n.x+(n.w||120)); maxy=Math.max(maxy,n.y+(n.h||40));
   });
   const pad=24; minx-=pad; miny-=pad; maxx+=pad; maxy+=pad;
+  _scholarBounds={minY:miny, maxY:maxy};
+  _syncRulerBranches();
   const cw=Math.max(1,maxx-minx), ch=Math.max(1,maxy-miny);
   const scale=Math.min(MM_W/cw, MM_H/ch);
   const ox=(MM_W-cw*scale)/2, oy=(MM_H-ch*scale)/2;
@@ -8478,10 +9456,11 @@ function updateMinimap(){
   // exact string match means the overview is already up to date. Skipping the
   // innerHTML write avoids re-parsing and re-rendering the whole SVG on renders
   // that didn't move nodes (selection changes, style tweaks, …).
-  if(rects === mm._prevRects){ updateMinimapViewport(); return; }
+  if(rects === mm._prevRects){ updateMinimapViewport(); _syncScholarRuler(); return; }
   mm._prevRects=rects;
   mm.innerHTML=`<svg viewBox="0 0 ${MM_W} ${MM_H}" width="${MM_W}" height="${MM_H}">${rects}<rect id="mmView" fill="none"/></svg>`;
   updateMinimapViewport();
+  _syncScholarRuler();
 }
 function updateMinimapViewport(){
   const mm=_mmEl; if(!mm||!mm._t) return;
@@ -16756,6 +17735,7 @@ function applyLook(id){
   if(map){ render(); autoLayout(); }
   remeasureForLookFont(LOOKS.find(l=>l.id===id));
   _syncLookFx();
+  _syncScholarRulerLook();
 }
 function remeasureForLookFont(look){
   if(look && look.font && look.font!=='inherit' && document.fonts && document.fonts.load){

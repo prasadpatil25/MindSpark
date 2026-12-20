@@ -3162,6 +3162,105 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
     border-top:1.5px solid var(--ink); border-bottom:1.5px solid var(--ink);
     box-shadow:none;
   }
+  /* Page-position ruler: a fixed right-edge rail with one tick per percent
+     (longer and labelled every fifth), a glowing accent needle with a
+     rolling three-digit percentage, a shaded bracket for the visible span,
+     a hover ghost line and pointer scrubbing. Mounted by app.js outside
+     LOOK_FX so the look registry keeps its single page-layer entry. The
+     rail is 60px wide and fades toward the map; hidden unless there is a
+     fine hover pointer in a desktop-width viewport, and animated by JS
+     transform/opacity only. */
+  .scholar-ruler{
+    position:fixed; top:0; right:0; z-index:19;   /* under the floating hint (20) and toolbars (30) */
+    width:60px; height:calc(100dvh / var(--ui-zoom, 1));
+    display:none; overflow:hidden; cursor:crosshair;
+    touch-action:none; -webkit-user-select:none; user-select:none;
+    font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .scholar-ruler.is-visible{ display:block; }
+  .scholar-ruler:focus-visible{ outline:1px solid var(--accent); outline-offset:-2px; }
+  .scholar-frost{
+    position:absolute; inset:0; pointer-events:none;
+    background:color-mix(in srgb, var(--paper) 55%, transparent);
+    -webkit-backdrop-filter:blur(9px); backdrop-filter:blur(9px);
+    -webkit-mask-image:linear-gradient(to left, #000 0 40%, rgba(0,0,0,.55) 72%, transparent 100%);
+    mask-image:linear-gradient(to left, #000 0 40%, rgba(0,0,0,.55) 72%, transparent 100%);
+  }
+  .scholar-track{ position:absolute; left:0; right:0; top:0; height:0; will-change:transform; }
+  .scholar-tick{ position:absolute; left:0; right:0; height:0; will-change:transform; }
+  .scholar-tick-line{
+    position:absolute; right:0; top:0; height:1px; width:10px;
+    background:var(--ink); transform-origin:right center;
+  }
+  .scholar-tick-line.major{ width:20px; }
+  .scholar-tick-label{
+    position:absolute; right:24px; top:0; transform:translateY(-50%);
+    font-size:9px; line-height:1; letter-spacing:.08em;
+    color:var(--ink); white-space:nowrap; pointer-events:none;
+  }
+  .scholar-bracket{
+    position:absolute; left:0; right:0; top:0; height:0; opacity:0;
+    pointer-events:none; will-change:transform,opacity;
+  }
+  .scholar-bracket-fill{ position:absolute; inset:0; background:var(--ink); }
+  .scholar-bracket-edge{ position:absolute; left:0; right:0; height:1px; background:var(--ink); opacity:.5; }
+  .scholar-bracket-top{ top:0; }
+  .scholar-bracket-bottom{ bottom:0; }
+  .scholar-needle{
+    position:absolute; left:0; right:0; top:0; height:0;
+    will-change:transform,opacity;
+  }
+  .scholar-needle-line{
+    position:absolute; left:0; right:0; top:0; height:1px;
+    background:var(--accent); box-shadow:0 0 6px var(--accent);
+  }
+  .scholar-readout{
+    position:absolute; right:2px; top:4px; white-space:nowrap;
+    font-size:9px; line-height:1; letter-spacing:.08em;
+    color:var(--accent-text);
+  }
+  .scholar-digits{ display:inline-flex; align-items:flex-start; height:1em; line-height:1; overflow:hidden; vertical-align:top; }
+  /* The column is a full 0-9 strip that slides; only .scholar-digits clips. A
+     clip here would slide away with the strip and blank every digit but 0. */
+  .scholar-digit-col{
+    display:flex; flex-direction:column;
+    will-change:transform; transition:transform .18s cubic-bezier(.2,.8,.2,1);
+  }
+  .scholar-digit-col>span{ display:block; height:1em; line-height:1em; }
+  .scholar-pct{ margin-left:2px; }
+  /* Branch names: the map's main branches beside the rail, like the website's
+     section names. The box ignores the pointer so the map under it stays
+     draggable; only the names themselves take clicks. */
+  .scholar-branches{
+    position:fixed; top:0; right:60px; z-index:19; width:170px;
+    height:calc(100dvh / var(--ui-zoom, 1));
+    display:none; pointer-events:none;
+  }
+  .scholar-branches.is-visible{ display:block; }
+  .scholar-branch{
+    position:absolute; right:0; top:0; max-width:100%;
+    padding:1px 6px; border:none; border-radius:4px; cursor:pointer; pointer-events:auto;
+    background:color-mix(in srgb, var(--paper) 82%, transparent); color:var(--ink);
+    font:600 11px/16px var(--sans); text-align:right;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+    will-change:transform,opacity;
+  }
+  .scholar-branch:hover{ color:var(--accent-text); }
+  .scholar-branch:focus-visible{ outline:2px solid var(--accent); outline-offset:-1px; }
+  .scholar-ghost{
+    position:absolute; left:0; right:0; top:0; height:0; opacity:0;
+    pointer-events:none; will-change:transform,opacity;
+  }
+  .scholar-ghost-line{ position:absolute; left:0; right:0; top:-1.5px; height:3px; background:var(--ink); }
+  @media (max-width:1023px), (pointer:coarse), (hover:none){
+    .scholar-ruler, .scholar-branches{ display:none !important; }
+  }
+  @media (prefers-reduced-motion: reduce){
+    .scholar-ruler *{ transition:none !important; animation:none !important; }
+  }
+  @media print{
+    .scholar-ruler, .scholar-branches{ display:none !important; }
+  }
 
 /* A sonar ping, because the static rings above are a DIAGRAM of sonar rather
      than sonar: the whole idea is a pulse. One ring expands from the centre and
