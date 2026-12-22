@@ -369,11 +369,11 @@ describe('look motion stays composited or canvas-bound', () => {
     }
   });
 
-  test('prefers-reduced-motion hides every sailboat layer, not just one', () => {
+  test('look animations off (or reduced motion) hides every sailboat layer, not just one', () => {
     // The three boat layers share one grouped rule; the swell keeps its own.
-    assert.match(CSS, /\.wave-layer,\.wave-layer-mid,\.wave-layer-far\{ display:none !important; \}/,
+    assert.match(CSS, /:root\[data-still\] \.wave-layer,:root\[data-still\] \.wave-layer-mid,:root\[data-still\] \.wave-layer-far\{ display:none !important; \}/,
       'a boat layer keeps animating for a user who asked the OS for less motion');
-    assert.match(CSS, /\.swell-layer\{ display:none !important; \}/,
+    assert.match(CSS, /:root\[data-still\] \.swell-layer\{ display:none !important; \}/,
       'the swell keeps animating for a user who asked the OS for less motion');
   });
 
@@ -511,10 +511,10 @@ describe('a look layer that follows the pan', () => {
     assert.match(sync, /translate3d\(0,/, 'vertical only: the gutter stays pinned to the left edge');
     assert.ok(!/backgroundPosition|background-position/.test(sync), 'a background shift would repaint the stage');
     assert.match(extractFunction('_syncLookFx'), /PAN_LAYERS\[/, 'mounting the look finds its pan layer');
-    // It moves only when the user moves the map, so reduced motion keeps it.
-    const reduced = CSS.slice(CSS.indexOf('@media (prefers-reduced-motion: reduce){\n  .wave-layer'));
-    assert.ok(!/\.page-layer/.test(reduced.slice(0, reduced.indexOf('}\n}') + 3)),
-      'the page layer is not an animation and should stay under prefers-reduced-motion');
+    // It moves only when the user moves the map, so it stays when look
+    // animations are still.
+    assert.ok(!/\[data-still\][^{]*\.(page|booklet)-layer/.test(CSS),
+      'the page layer is not an animation and should stay when look animations are still');
   });
 
   test('the PNG export anchors the page to the map the way the screen does', () => {

@@ -382,6 +382,7 @@ export const ROOT_SURFACE = {
   // Written straight on the booklet paper.
   '.exam-margin': 'var(--paper)', '.exam-margin button': 'var(--paper)',
   '.exam-q': 'var(--paper)', '.exam-part': 'var(--paper)',
+  '.exam-label': 'var(--paper)', '.exam-value': 'var(--paper)',
 
   // The second half below covers selectors whose parent is a real DOM element
   // that the selector string does not name. `#tabRow .tab-close` never mentions

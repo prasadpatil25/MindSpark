@@ -2318,7 +2318,7 @@ function _rulerClockNow(){
 function _rulerMedia(query){
   try{ return !!(window.matchMedia && window.matchMedia(query).matches); }catch(e){ return false; }
 }
-function _rulerReducedMotion(){ return _rulerMedia('(prefers-reduced-motion: reduce)'); }
+function _rulerReducedMotion(){ return lookStill(); }
 function _rulerMobileUa(){
   try{ return /Android|iPhone|iPad|iPod|Mobile/i.test((typeof navigator !== 'undefined' && navigator.userAgent) || ''); }catch(e){ return false; }
 }
@@ -2603,7 +2603,8 @@ function _ensureScholarRuler(){
   _rulerState.geo = null;
   _rulerMediaUnsub = [];
   if(typeof window !== 'undefined' && window.matchMedia){
-    for(const q of [SCHOLAR_RULER_MEDIA, '(prefers-reduced-motion: reduce)']){
+    // Reduced motion reaches the ruler through applyLookMotion().
+    for(const q of [SCHOLAR_RULER_MEDIA]){
       try{
         const mq = window.matchMedia(q);
         const onChange = () => { if(_scholarRuler) _syncScholarRuler(); };
@@ -2770,6 +2771,7 @@ function _syncExamMarginLook(){
   if(!on){
     if(_examBox) _examBox.remove();
     _examBox = null; _examItems = [];
+    _syncExamHeader();
     return;
   }
   if(!_examBox){
@@ -2781,9 +2783,54 @@ function _syncExamMarginLook(){
   }
   _syncExamMargin();
 }
+// The answer sheet's header: Roll No. left blank, the map's title as the
+// subject and today's date, written above the first question. It sits on the
+// paper in map space, so it pans and zooms with the map and is never under a
+// floating toolbar. Sizes in map px; the PNG painter draws the same box.
+const EXAM_HEADER = { h:58, gap:34, minW:480, rollW:150, dateW:150 };
+let _examHead=null;
+function examHeaderOn(){
+  return document.documentElement.getAttribute('data-look')==='iitian';
+}
+function examHeaderBox(b){
+  const {h, gap, minW}=EXAM_HEADER;
+  return {left:b.minx, top:b.miny-gap-h, width:Math.max(minW, b.maxx-b.minx), height:h};
+}
+function examHeaderFields(){
+  return [
+    {label:'Roll No.', value:'', width:EXAM_HEADER.rollW},
+    {label:'Subject', value:(map && map.title) || 'Untitled map', width:0},
+    {label:'Date', value:new Date().toLocaleDateString(undefined, {day:'numeric', month:'short', year:'numeric'}), width:EXAM_HEADER.dateW},
+  ];
+}
+function _syncExamHeader(){
+  const b=_examBox && visibleBounds();
+  if(!b){ if(_examHead){ _examHead.remove(); _examHead=null; } return; }
+  if(!_examHead){
+    _examHead=document.createElement('div');
+    _examHead.className='exam-head';
+    _examHead.setAttribute('aria-hidden', 'true');   // the title and date are said elsewhere
+    for(const f of examHeaderFields()){
+      const cell=document.createElement('div');
+      cell.className='exam-field';
+      if(f.width) cell.style.flex='0 0 '+f.width+'px';
+      cell.innerHTML='<span class="exam-label"></span><span class="exam-value"></span>';
+      cell.firstChild.textContent=f.label;
+      _examHead.appendChild(cell);
+    }
+  }
+  if(_examHead.parentNode!==viewport) viewport.appendChild(_examHead);
+  const box=examHeaderBox(b), s=_examHead.style;
+  s.left=box.left+'px'; s.top=box.top+'px'; s.width=box.width+'px'; s.height=box.height+'px';
+  examHeaderFields().forEach((f, i)=>{
+    const v=_examHead.children[i].lastChild;
+    if(v.textContent!==f.value) v.textContent=f.value;
+  });
+}
 // After every render: names, order, progress or heights may have changed.
 function _syncExamMargin(){
   if(!_examBox) return;
+  _syncExamHeader();
   const qs = examFromMap();
   _examItems = syncNodeButtons(_examBox, _examItems, qs.flatMap(q => [
     {id: q.id, text: 'Q' + q.no, name: q.name, cls: 'exam-q exam-col' + q.col, q},
@@ -2811,6 +2858,9 @@ function _placeExamMargin(){
   _examBox.style.transform = `translate3d(0, ${view.y}px, 0)`;
   if(view.k === _examK) return;
   _examK = view.k;
+  // Marks are written past the rule, where a zoomed-out map's topics sit (on a
+  // phone the fitted map starts right there), so they come with the parts.
+  _examBox.classList.toggle('exam-zoomed', view.k >= EXAM_MARGIN.partsFrom);
   const at = examPlace(_examItems.filter(it => it.q).map(it => it.q), view.k, EXAM_MARGIN.gap, EXAM_MARGIN.partsFrom);
   for(const it of _examItems){
     const y = at.get(it.id);
@@ -8423,6 +8473,15 @@ function nodeBarBasePosition(n){
 // edge. Always recomputes from the canonical base position first, so
 // corrections never accumulate/drift across repeated calls (e.g. while
 // panning or zooming with a node selected).
+// The bar's on-screen box from its last real measurement. The bar is
+// counter-scaled, so its box keeps its size at every zoom and only moves with
+// its anchor (the top centre, at pos in map space): a pan or zoom shifts the
+// remembered box instead of measuring again. Reading the box forces the
+// browser to finish all pending style and layout work, which on every pan
+// step cost about 3 ms, more with the Research Scholar ruler to restyle.
+// Remeasured for a new bar (every rebuild makes one), another node, display
+// size or stage box.
+let _nodeBarBox=null;
 function positionAndClampNodeBar(bar, n){
   const pos=nodeBarBasePosition(n);
   bar.style.left=pos.left+'px';
@@ -8439,8 +8498,18 @@ function positionAndClampNodeBar(bar, n){
   // make on every single pan/zoom/drag frame.
   const bounds=(_prevStageRect && _prevStageRect.width>1) ? _prevStageRect : stage.getBoundingClientRect();
   const margin=8*z;   // keep the comparison in the same raw space as bounds/rect rather than mixing a CSS-px margin into it
-  const rect=bar.getBoundingClientRect();
   const k=view.k||1;
+  const ax=(view.x+pos.left*k)*z, ay=(view.y+pos.top*k)*z;
+  const c=_nodeBarBox;
+  let rect;
+  if(c && c.bar===bar && c.n===n && c.z===z && c.bounds===bounds){
+    const dx=ax-c.ax, dy=ay-c.ay;
+    rect={left:c.left+dx, right:c.right+dx, top:c.top+dy, bottom:c.bottom+dy};
+  }else{
+    const r=bar.getBoundingClientRect();
+    rect=r;
+    _nodeBarBox = r.width>0 ? {bar, n, z, bounds, ax, ay, left:r.left, right:r.right, top:r.top, bottom:r.bottom} : null;
+  }
   let dx=0, dy=0;
   const maxLeft=bounds.right-margin, minLeft=bounds.left+margin;
   if(rect.right>maxLeft) dx=maxLeft-rect.right;
@@ -9082,13 +9151,25 @@ function setZoom(percent, immediate){
   if(immediate){ cancelAnimationFrame(_viewAnimRAF); view.x=tx; view.y=ty; view.k=k; applyView(); saveMapView(); return; }
   animateViewTo({x:tx,y:ty,k}, 160, saveMapView);
 }
-function computeFitView(){   // pure calculation - does not touch `view` or the DOM
+// The box around every topic on show, in map px, or null for an empty map.
+function visibleBounds(){
   if(!map) return null;
-  const xs=[],ys=[],xe=[],ye=[];
   const hidden=hiddenSet();
-  for(const id in map.nodes){ if(hidden.has(id))continue; const n=map.nodes[id];xs.push(n.x);ys.push(n.y);xe.push(n.x+(n.w||120));ye.push(n.y+(n.h||40)); }
-  if(!xs.length) return null;
-  const minx=Math.min(...xs),miny=Math.min(...ys),maxx=Math.max(...xe),maxy=Math.max(...ye);
+  let minx=Infinity, miny=Infinity, maxx=-Infinity, maxy=-Infinity;
+  for(const id in map.nodes){
+    if(hidden.has(id)) continue;
+    const n=map.nodes[id];
+    minx=Math.min(minx, n.x); miny=Math.min(miny, n.y);
+    maxx=Math.max(maxx, n.x+(n.w||120)); maxy=Math.max(maxy, n.y+(n.h||40));
+  }
+  return minx<Infinity ? {minx, miny, maxx, maxy} : null;
+}
+function computeFitView(){   // pure calculation - does not touch `view` or the DOM
+  const b=visibleBounds();
+  if(!b) return null;
+  const {minx, maxx, maxy}=b;
+  // The answer sheet's header is part of the page: fit it in too.
+  const miny=examHeaderOn() ? examHeaderBox(b).top : b.miny;
   const {w:SW,h:SH}=_stageSize();
   // If the stage hasn't been laid out yet (e.g. fit() called during initial boot
   // before first paint), bail rather than computing a view that throws the map
@@ -14568,7 +14649,9 @@ async function exportPNG(opts){
   ids.forEach(i=>{const n=map.nodes[i];minx=Math.min(minx,n.x);miny=Math.min(miny,n.y);maxx=Math.max(maxx,n.x+(n.w||120));maxy=Math.max(maxy,n.y+(n.h||40));});
   const pad=50;
   // The answer booklet writes in its left margin; start the map to the right of it.
-  if(!noBg && document.documentElement.getAttribute('data-look')==='iitian') minx-=110;
+  // and above the first question, its header.
+  const examHead = !noBg && examHeaderOn() ? examHeaderBox({minx,miny,maxx,maxy}) : null;
+  if(examHead){ minx-=110; miny=examHead.top; maxx=Math.max(maxx, examHead.left+examHead.width); }
   const W=(maxx-minx+pad*2),H=(maxy-miny+pad*2);
   const scale=pngExportScale(W, H, _isIOSLike());
   const cv=document.createElement('canvas');cv.width=W*scale;cv.height=H*scale;
@@ -14816,6 +14899,28 @@ async function exportPNG(opts){
         write(q.id, 'Q'+q.no, x, '700 19px Caveat, cursive', css('--ink') || themeInk, 'right');
         if(q.marks) write(q.id, examMarks(q), q.col ? 74 : 108, '700 17px Caveat, cursive', css('--accent-text') || accentColor, 'left');
         for(const p of q.parts) write(p.id, '('+p.letter+')', x, '500 16px Caveat, cursive', css('--ink-soft') || themeInk, 'right');
+      }
+      // The header, the same box and fields as .exam-head on screen.
+      if(examHead){
+        const X=examHead.left-minx+pad, Y=examHead.top-miny+pad, W=examHead.width, Hh=examHead.height;
+        ctx.globalAlpha=0.55; ctx.strokeStyle=accentColor; ctx.lineWidth=1.5;
+        ctx.strokeRect(X+0.5, Y+0.5, W, Hh);
+        const fields=examHeaderFields();
+        const flex=W-fields.reduce((a, f)=>a+f.width, 0);
+        let fx=X;
+        fields.forEach((f, i)=>{
+          const fw=f.width || flex;
+          if(i){ ctx.globalAlpha=0.35; ctx.beginPath(); ctx.moveTo(fx+0.5, Y); ctx.lineTo(fx+0.5, Y+Hh); ctx.stroke(); }
+          ctx.globalAlpha=1; ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+          ctx.font='600 10px '+(css('--sans') || 'sans-serif'); ctx.fillStyle=css('--ink-soft') || themeInk;
+          ctx.fillText(f.label.toUpperCase(), fx+10, Y+17);
+          ctx.font='600 21px Caveat, cursive'; ctx.fillStyle=css('--ink') || themeInk;
+          let t=f.value;
+          while(t && ctx.measureText(t).width>fw-20) t=t.slice(0, -2)+'\u2026';
+          if(t) ctx.fillText(t, fx+10, Y+Hh-12);
+          fx+=fw;
+        });
+        ctx.globalAlpha=1;
       }
       ctx.restore();
     } else if(look==='research-scholar'){
@@ -17474,6 +17579,39 @@ async function applyGrootFace(){
   if(u && (root.getAttribute('data-look')||'') === 'groot') root.style.setProperty('--groot-face', 'url("' + u + '")');
 }
 
+// ---- Look animations: on, or still ----
+// The scenery some looks move (the boats, the rain, the gondolas, the hatch,
+// the Research Scholar ruler's flourishes) stays still when the device asks
+// for less motion or when the person turns look animations off in the theme
+// panel. Either way it is the same: <html data-still> hides or pauses the
+// layers in CSS, and the canvas loop and the ruler ask lookStill().
+const LOOK_MOTION_KEY='mindspark:lookMotion';
+const _reducedMotionQ = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+function lookMotionOn(){
+  try{ return localStorage.getItem(LOOK_MOTION_KEY)!=='off'; }catch(e){ return true; }
+}
+function lookStill(){
+  return !lookMotionOn() || !!(_reducedMotionQ && _reducedMotionQ.matches);
+}
+function applyLookMotion(){
+  document.documentElement.toggleAttribute('data-still', lookStill());
+  if(typeof _fxReducedChanged==='function') _fxReducedChanged();
+  if(typeof _scholarRuler!=='undefined' && _scholarRuler) _syncScholarRuler();
+}
+function setLookMotion(on){
+  try{ if(on) localStorage.removeItem(LOOK_MOTION_KEY); else localStorage.setItem(LOOK_MOTION_KEY, 'off'); }
+  catch(e){ console.warn('Could not save the look animation choice:', e.message); }
+  applyLookMotion();
+  toast(on && lookStill() ? 'Look animations on, but your device asks for less motion'
+                          : 'Look animations '+(on ? 'on' : 'off'));
+}
+if(_reducedMotionQ && _reducedMotionQ.addEventListener) _reducedMotionQ.addEventListener('change', applyLookMotion);
+// A look moves if it mounts a layer that is not just paper following the pan.
+function lookAnimates(id){
+  const layers=LOOK_FX[id];
+  return !!layers && layers.some(c=>!PAN_LAYERS[c]);
+}
+
 // ---- Per-look effect layer ----
 // Declared ahead of applyLook() and the boot call that runs it (further down,
 // at script evaluation time): LOOK_FX and _fxEl are const/let, and this block
@@ -17511,7 +17649,7 @@ let _fxEl=null, _fxEls=[], _fxLayers=null;
 let _fxCanvas=null, _fxCtx=null, _fxRaf=null, _fxW=0, _fxH=0;
 let _fxPausedUntil=0, _fxResizeTimer=null, _fxResizeObs=null;
 let _fxDraw=null, _fxOnAlloc=null, _fxOnStop=null, _fxColorVar='', _fxColor='';
-let _fxReducedQ=null, _fxLast=0, _fxMinGap=0, _fxVisible=true, _fxSeen=null;
+let _fxLast=0, _fxMinGap=0, _fxVisible=true, _fxSeen=null;
 // A capped look's frames arrive a display frame apart, give or take a
 // millisecond or two. Without some slack, one that comes a hair early waits a
 // whole extra frame: a 15 fps cap ran at 13.
@@ -17608,9 +17746,6 @@ function _startFxCanvas(spec){
   _fxMinGap=spec.fps ? 1000/spec.fps : 0;
   _fxUpdateColor();
   _fxApplySize();
-  if(_fxReducedQ) _fxReducedQ.removeEventListener('change', _fxReducedChanged);
-  _fxReducedQ=window.matchMedia('(prefers-reduced-motion: reduce)');
-  _fxReducedQ.addEventListener('change', _fxReducedChanged);
   if(_fxResizeObs) _fxResizeObs.disconnect();
   if(window.ResizeObserver){
     _fxResizeObs=new ResizeObserver(_fxResize);
@@ -17632,7 +17767,7 @@ function _startFxCanvas(spec){
   if(_fxShouldRun()) _fxRaf=requestAnimationFrame(_fxFrame);
 }
 function _fxShouldRun(){
-  return _fxVisible && !(_fxReducedQ && _fxReducedQ.matches);
+  return _fxVisible && !lookStill();
 }
 // The OS setting flipped, or the layer came into or out of view: stop, or
 // pick the loop back up.
@@ -17649,7 +17784,6 @@ function _fxIntersect(entries){
 }
 function _stopFxCanvas(){
   if(_fxRaf){ cancelAnimationFrame(_fxRaf); _fxRaf=null; }
-  if(_fxReducedQ){ _fxReducedQ.removeEventListener('change', _fxReducedChanged); _fxReducedQ=null; }
   if(_fxOnStop) _fxOnStop();
   if(_fxResizeTimer){ clearTimeout(_fxResizeTimer); _fxResizeTimer=null; }
   if(_fxResizeObs){ _fxResizeObs.disconnect(); _fxResizeObs=null; }
@@ -17940,6 +18074,7 @@ function applyLook(id){
   //    outdated sizes.
   if(map){ render(); autoLayout(); }
   remeasureForLookFont(LOOKS.find(l=>l.id===id));
+  applyLookMotion();   // before the layers mount, so a still look never shows a frame of motion
   _syncLookFx();
   _syncScholarRulerLook();
   _syncExamMarginLook();
@@ -19316,7 +19451,7 @@ $('#themeBtn').onclick=(e)=>{
       <div class="tp-grid tp-scroll-row">
         ${LOOKS.map(l=>`
           <button class="theme-opt${l.id===curLook?' active':''}" data-cat="look" data-id="${l.id}">
-            ${buildLookThumb(l)}<span class="theme-name">${l.name}</span>
+            ${buildLookThumb(l)}<span class="theme-name">${l.name}</span>${lookAnimates(l.id) ? '<span class="look-moves" aria-hidden="true" title="Animated">\u224B</span><span class="sr-only">, animated</span>' : ''}
           </button>`).join('')}
       </div>
     </div>
@@ -19357,6 +19492,13 @@ $('#themeBtn').onclick=(e)=>{
         <button class="scale-opt${isUiScaleAuto()?' active':''}" data-scale="auto">${autoScaleLabel()}</button>
         ${[80,90,100,110,125,150,200].map(p=>`
           <button class="scale-opt${(!isUiScaleAuto() && p===Math.round(getUiScale()*100))?' active':''}" data-scale="${p}">${p}%</button>`).join('')}
+      </div>
+    </div>
+    <div class="tp-section">
+      <div class="tp-label" id="tpMotionLabel">Look animations <span class="tp-hint">${_reducedMotionQ && _reducedMotionQ.matches ? 'still: your device asks for less motion' : 'the moving scenery of \u224B looks'}</span></div>
+      <div class="tp-scale" role="group" aria-labelledby="tpMotionLabel">
+        ${[['on','On'],['off','Off']].map(([v,t])=>`
+          <button class="motion-opt${(v==='on')===lookMotionOn()?' active':''}" data-motion="${v}" aria-pressed="${(v==='on')===lookMotionOn()}">${t}</button>`).join('')}
       </div>
     </div>`;
   document.body.appendChild(themePanel);
@@ -19438,6 +19580,17 @@ $('#themeBtn').onclick=(e)=>{
       // approach regardless of how many sections a category happens to span.
       themePanel.querySelectorAll(`.theme-opt[data-cat="${cat}"]`).forEach(o=>o.classList.remove('active'));
       opt.classList.add('active');
+    };
+  });
+  themePanel.querySelectorAll('.motion-opt').forEach(opt=>{
+    opt.onclick=ev=>{
+      ev.stopPropagation();
+      setLookMotion(opt.dataset.motion==='on');
+      themePanel.querySelectorAll('.motion-opt').forEach(o=>{
+        const on=o===opt;
+        o.classList.toggle('active', on);
+        o.setAttribute('aria-pressed', String(on));
+      });
     };
   });
   themePanel.querySelectorAll('.scale-opt').forEach(opt=>{
@@ -19782,6 +19935,7 @@ const PREFS = [
   // Appearance - the choices the palette panel and the chrome remember
   { key:'mindspark:theme',             kind:'pref',      section:'Appearance', label:'Colour theme',      show:v=>v||'light (default)' },
   { key:'mindspark:look',              kind:'pref',      section:'Appearance', label:'"I am" look',       show:v=>v||'office (default)' },
+  { key:'mindspark:lookMotion',        kind:'pref',      section:'Appearance', label:'Look animations',   show:v=>v==='off' ? 'off' : 'on (default)' },
   { key:'mindspark:uiLayout',          kind:'pref',      section:'Appearance', label:'Interface layout',  show:v=>v||'modern (default)' },
   { key:'mindspark:uiScale',           kind:'pref',      section:'Appearance', label:'Interface scale',   show:v=>v ? Math.round(parseFloat(v)*100)+'%' : 'auto' },
   { key:'mindspark:sideW',             kind:'pref',      section:'Appearance', label:'Sidebar width',     show:v=>v||'default' },
