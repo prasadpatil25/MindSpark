@@ -369,11 +369,11 @@ describe('look motion stays composited or canvas-bound', () => {
     }
   });
 
-  test('look animations off (or reduced motion) hides every sailboat layer, not just one', () => {
+  test('look animations off (or reduced motion) stops every sailboat layer where it is, not just one', () => {
     // The three boat layers share one grouped rule; the swell keeps its own.
-    assert.match(CSS, /:root\[data-still\] \.wave-layer,:root\[data-still\] \.wave-layer-mid,:root\[data-still\] \.wave-layer-far\{ display:none !important; \}/,
+    assert.match(CSS, /:root\[data-still\] \.wave-layer,:root\[data-still\] \.wave-layer-mid,:root\[data-still\] \.wave-layer-far\{ animation-play-state:paused !important; \}/,
       'a boat layer keeps animating for a user who asked the OS for less motion');
-    assert.match(CSS, /:root\[data-still\] \.swell-layer\{ display:none !important; \}/,
+    assert.match(CSS, /:root\[data-still\] \.swell-layer\{ animation-play-state:paused !important; \}/,
       'the swell keeps animating for a user who asked the OS for less motion');
   });
 

@@ -37,7 +37,7 @@ function loop({ reduced = false, fps, observer, onDisconnect } = {}) {
     let _fxLast=0, _fxMinGap=0, _fxVisible=true, _fxSeen=null;
     const FX_CAP_SLACK_MS=4;
     function _fxResize(){}
-    ${['_fxFrame', '_startFxCanvas', '_stopFxCanvas', '_fxReducedChanged', '_fxShouldRun', '_fxIntersect', '_fxUpdateColor', '_fxApplySize'].map(extractFunction).join('\n')}
+    ${['_fxFrame', '_startFxCanvas', '_stopFxCanvas', '_fxReducedChanged', '_fxShouldRun', '_fxIntersect', '_fxUpdateColor', '_fxApplySize', '_fxDrawStill'].map(extractFunction).join('\n')}
   `, context);
   const spec = { canvasClass: 'c', draw: (ctx, w, h, dt) => { draws++; context.dts.push(dt); }, fps };
   context.dts = [];
@@ -120,7 +120,19 @@ describe('the animated-look frame loop', () => {
     l.context._fxReducedChanged();
     assert.equal(l.frames.length, 1);
     l.frame(16);
-    assert.equal(l.draws, 1);
+    assert.equal(l.draws, 2, 'the still frame, then the first moving one');
+  });
+
+  test('a look that starts still draws one frame and keeps it, also after a resize', () => {
+    const l = loop({ reduced: true });
+    assert.equal(l.draws, 1, 'one frame, so the scenery shows');
+    assert.deepEqual(l.context.dts, [0], 'drawn without moving');
+    assert.equal(l.frames.length, 0, 'and no loop');
+    l.context.stage.clientWidth = 900;
+    l.context._fxApplySize();
+    assert.equal(l.draws, 2, 'a resize clears the canvas, so it is drawn again');
+    l.context._fxApplySize();
+    assert.equal(l.draws, 2, 'but not when nothing changed');
   });
 
   test('stilling look animations while it runs stops the loop', () => {
