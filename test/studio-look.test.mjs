@@ -65,9 +65,8 @@ describe('the studio hatch sways on the shared look canvas', () => {
     assert.match(CSS, /:root\[data-look="studio"\] \.studio-layer\{display:block;\}/);
   });
 
-  test('reduced motion hides the canvas, leaving the static hatch', () => {
-    const rm = [...CSS.matchAll(/@media \(prefers-reduced-motion: reduce\)\{([\s\S]*?)\n\}/g)].map(m => m[1]).join('\n');
-    assert.match(rm, /\.studio-layer\{ display:none !important; \}/);
+  test('still look animations hide the canvas, leaving the static hatch', () => {
+    assert.match(CSS, /:root\[data-still\] \.studio-layer\{ display:none !important; \}/);
     assert.match(CSS, /:root\[data-look="studio"\] \.stage\{\s*background-image:\s*repeating-linear-gradient\(45deg/);
   });
 });

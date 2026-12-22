@@ -13,8 +13,8 @@ const APP = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
 
 function loop({ reduced = false, fps, observer, onDisconnect } = {}) {
   const frames = [];
-  let draws = 0, listeners = new Set();
-  const query = { matches: reduced, addEventListener: (k, f) => listeners.add(f), removeEventListener: (k, f) => listeners.delete(f) };
+  let draws = 0;
+  const query = { matches: reduced };
   const canvas = { width: 0, height: 0, style: {}, getContext: () => ({ setTransform() {} }) };
   const context = vm.createContext({
     requestAnimationFrame: f => { frames.push(f); return frames.length; },
@@ -27,13 +27,14 @@ function loop({ reduced = false, fps, observer, onDisconnect } = {}) {
     MutationObserver: class { observe() {} },
     stage: { clientWidth: 800, clientHeight: 600 },
     performance: { now: () => 0 },
+    lookStill: () => query.matches,
     _fxEl: { querySelector: () => canvas, appendChild() {} },
   });
   vm.runInContext(`
     let _fxCanvas=null, _fxCtx=null, _fxRaf=null, _fxW=0, _fxH=0;
     let _fxPausedUntil=0, _fxResizeTimer=null, _fxResizeObs=null;
     let _fxDraw=null, _fxOnAlloc=null, _fxOnStop=null, _fxColorVar='', _fxColor='';
-    let _fxReducedQ=null, _fxLast=0, _fxMinGap=0, _fxVisible=true, _fxSeen=null;
+    let _fxLast=0, _fxMinGap=0, _fxVisible=true, _fxSeen=null;
     const FX_CAP_SLACK_MS=4;
     function _fxResize(){}
     ${['_fxFrame', '_startFxCanvas', '_stopFxCanvas', '_fxReducedChanged', '_fxShouldRun', '_fxIntersect', '_fxUpdateColor', '_fxApplySize'].map(extractFunction).join('\n')}
@@ -43,7 +44,7 @@ function loop({ reduced = false, fps, observer, onDisconnect } = {}) {
   context._startFxCanvas(spec);
   // Run the queued frame at time `now`.
   const frame = now => { const f = frames.shift(); if (f) f(now); return !!f; };
-  return { context, frames, frame, query, listeners, get draws() { return draws; } };
+  return { context, frames, frame, query, get draws() { return draws; } };
 }
 
 describe('the animated-look frame loop', () => {
@@ -110,30 +111,25 @@ describe('the animated-look frame loop', () => {
     assert.ok(l.draws >= 59, String(l.draws));
   });
 
-  test('with reduced motion the loop never starts, and starts when the setting is turned off', () => {
+  // applyLookMotion() calls _fxReducedChanged when the device setting or the
+  // theme panel switch changes; here the query stands in for lookStill().
+  test('with look animations still the loop never starts, and starts when they are back', () => {
     const l = loop({ reduced: true });
     assert.equal(l.frames.length, 0, 'no frame requested');
     l.query.matches = false;
-    for (const f of l.listeners) f();
+    l.context._fxReducedChanged();
     assert.equal(l.frames.length, 1);
     l.frame(16);
     assert.equal(l.draws, 1);
   });
 
-  test('turning reduced motion on while it runs stops the loop', () => {
+  test('stilling look animations while it runs stops the loop', () => {
     const l = loop();
     l.frame(16);
     l.query.matches = true;
-    for (const f of l.listeners) f();
+    l.context._fxReducedChanged();
     assert.equal(l.frames.length, 0);
     assert.equal(l.frame(32), false, 'nothing left to run');
-  });
-
-  test('stopping the look removes its reduced-motion listener', () => {
-    const l = loop();
-    assert.equal(l.listeners.size, 1);
-    l.context._stopFxCanvas();
-    assert.equal(l.listeners.size, 0);
   });
 });
 

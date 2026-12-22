@@ -68,8 +68,35 @@ describe('margin wiring', () => {
     assert.match(extractFunction('updateMinimap'), /_syncExamMargin\(\)/);
     assert.match(extractFunction('applyView'), /_placeExamMargin\(\)/);
   });
+  test('marks show only zoomed in, with the parts, so they never sit on a fitted map', () => {
+    assert.match(extractFunction('_placeExamMargin'), /classList\.toggle\('exam-zoomed', view\.k >= EXAM_MARGIN\.partsFrom\)/);
+  });
   test('the ruler and the margin share one set of buttons, keys and jump', () => {
     for (const fn of ['_syncExamMargin', '_syncRulerBranches']) assert.match(extractFunction(fn), /syncNodeButtons\(/);
     for (const fn of ['_syncExamMarginLook', '_wireScholarRuler']) assert.match(extractFunction(fn), /wireNodeButtons\(/);
+  });
+});
+
+describe('the answer sheet header', () => {
+  const EXAM_HEADER = extractConst('EXAM_HEADER');
+  const { examHeaderBox } = loadFns(['examHeaderBox'], { EXAM_HEADER });
+
+  test('sits above the first question, as wide as the map and never narrower than its fields', () => {
+    const b = examHeaderBox({ minx: -300, miny: 100, maxx: 900, maxy: 800 });
+    assert.equal(b.left, -300);
+    assert.equal(b.top + b.height + EXAM_HEADER.gap, 100, 'a gap above the topmost topic');
+    assert.equal(b.width, 1200);
+    assert.equal(examHeaderBox({ minx: 0, miny: 0, maxx: 50, maxy: 50 }).width, EXAM_HEADER.minW);
+    assert.ok(EXAM_HEADER.minW > EXAM_HEADER.rollW + EXAM_HEADER.dateW + 100, 'room left for the subject');
+  });
+
+  test('fit to screen, the screen and the PNG all use the same box', () => {
+    assert.match(extractFunction('computeFitView'), /examHeaderOn\(\) \? examHeaderBox\(b\)\.top : b\.miny/);
+    assert.match(extractFunction('_syncExamHeader'), /examHeaderBox\(b\)/);
+    const png = extractFunction('exportPNG');
+    assert.match(png, /examHeaderBox\(\{minx,miny,maxx,maxy\}\)/);
+    assert.match(png, /examHeaderFields\(\)/, 'the painter writes the same fields');
+    assert.match(extractFunction('_syncExamMargin'), /_syncExamHeader\(\)/, 'kept up to date on every render');
+    assert.match(extractFunction('_syncExamMarginLook'), /_syncExamHeader\(\)/, 'and removed with the look');
   });
 });
