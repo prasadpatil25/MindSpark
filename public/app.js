@@ -17606,6 +17606,22 @@ function setLookMotion(on){
                           : 'Look animations '+(on ? 'on' : 'off'));
 }
 if(_reducedMotionQ && _reducedMotionQ.addEventListener) _reducedMotionQ.addEventListener('change', applyLookMotion);
+// The \u224B button beside the Look settings cog. Pressed means your choice is
+// on; it shows paused whenever the looks are still, and says why when the
+// device setting is what holds them.
+function lookMotionButtonState(on, reduced){
+  const label = on && !reduced ? 'Look animations: on'
+    : !on ? 'Look animations: off'
+    : 'Look animations: off, because your device asks for less motion';
+  return { pressed:on, paused:!on || reduced, label };
+}
+function paintLookMotionButton(btn){
+  const s=lookMotionButtonState(lookMotionOn(), !!(_reducedMotionQ && _reducedMotionQ.matches));
+  btn.setAttribute('aria-pressed', String(s.pressed));
+  btn.setAttribute('aria-label', s.label);
+  btn.title=s.label;
+  btn.classList.toggle('paused', s.paused);
+}
 // A look moves if it mounts a layer that is not just paper following the pan.
 function lookAnimates(id){
   const layers=LOOK_FX[id];
@@ -17693,6 +17709,13 @@ function _fxApplySize(){
   _fxCanvas.style.width=sw+'px'; _fxCanvas.style.height=sh+'px';
   _fxCtx.setTransform(dpr,0,0,dpr,0,0);
   if(_fxOnAlloc) _fxOnAlloc(sw,sh);
+  // A new size clears the bitmap. A still look has no loop to paint it again,
+  // and would lose its scenery.
+  if(!_fxShouldRun()) _fxDrawStill();
+}
+// One frame, for a look that is still: the scenery stays, stopped.
+function _fxDrawStill(){
+  if(_fxDraw && _fxCtx && _fxW && _fxH) _fxDraw(_fxCtx, _fxW, _fxH, 0);
 }
 function _fxResize(){
   if(!_fxCanvas || !stage) return;
@@ -17872,7 +17895,9 @@ function _drawGondolas(ctx, w, h, dt){
   cabin(1.5 - t/22000);                        // right to left, half a loop apart
   ctx.globalAlpha=1;
 }
-_drawGondolas.t=0;
+// Starts with both cabins in view (a tenth and four tenths along the cable),
+// so a look that starts still shows them, not one parked off the edge.
+_drawGondolas.t=2200;
 // ---- Studio drafting cross-hatch (canvas) ----
 // The "in the Studio" look paints a 45/-45 cross-hatch on the stage (CSS at
 // `:root[data-look="studio"] .stage`), but it was static. The same shared
@@ -19447,6 +19472,7 @@ $('#themeBtn').onclick=(e)=>{
     <div class="tp-section tp-section-special">
       <div class="tp-label">I am
         <button class="tp-cog" data-cog="look" title="Look settings (JSON)">\u2699</button>
+        <button class="tp-motion" type="button">\u224B</button>
       </div>
       <div class="tp-grid tp-scroll-row">
         ${LOOKS.map(l=>`
@@ -19492,13 +19518,6 @@ $('#themeBtn').onclick=(e)=>{
         <button class="scale-opt${isUiScaleAuto()?' active':''}" data-scale="auto">${autoScaleLabel()}</button>
         ${[80,90,100,110,125,150,200].map(p=>`
           <button class="scale-opt${(!isUiScaleAuto() && p===Math.round(getUiScale()*100))?' active':''}" data-scale="${p}">${p}%</button>`).join('')}
-      </div>
-    </div>
-    <div class="tp-section">
-      <div class="tp-label" id="tpMotionLabel">Look animations <span class="tp-hint">${_reducedMotionQ && _reducedMotionQ.matches ? 'still: your device asks for less motion' : 'the moving scenery of \u224B looks'}</span></div>
-      <div class="tp-scale" role="group" aria-labelledby="tpMotionLabel">
-        ${[['on','On'],['off','Off']].map(([v,t])=>`
-          <button class="motion-opt${(v==='on')===lookMotionOn()?' active':''}" data-motion="${v}" aria-pressed="${(v==='on')===lookMotionOn()}">${t}</button>`).join('')}
       </div>
     </div>`;
   document.body.appendChild(themePanel);
@@ -19582,17 +19601,15 @@ $('#themeBtn').onclick=(e)=>{
       opt.classList.add('active');
     };
   });
-  themePanel.querySelectorAll('.motion-opt').forEach(opt=>{
-    opt.onclick=ev=>{
+  const motionBtn=themePanel.querySelector('.tp-motion');
+  if(motionBtn){
+    paintLookMotionButton(motionBtn);
+    motionBtn.onclick=ev=>{
       ev.stopPropagation();
-      setLookMotion(opt.dataset.motion==='on');
-      themePanel.querySelectorAll('.motion-opt').forEach(o=>{
-        const on=o===opt;
-        o.classList.toggle('active', on);
-        o.setAttribute('aria-pressed', String(on));
-      });
+      setLookMotion(!lookMotionOn());
+      paintLookMotionButton(motionBtn);
     };
-  });
+  }
   themePanel.querySelectorAll('.scale-opt').forEach(opt=>{
     opt.onclick=ev=>{
       ev.stopPropagation();

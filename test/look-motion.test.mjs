@@ -32,14 +32,38 @@ test('one switch reaches the CSS, the canvas loop and the ruler', () => {
   assert.match(extractFunction('applyLook'), /applyLookMotion\(\);[\s\S]*_syncLookFx\(\)/, 'set before the layers mount');
   assert.ok(!/@media \(prefers-reduced-motion: ?reduce\)\{[^}]*(matrix-rain|wave-layer|studio-layer|mountain-layer)/.test(CSS),
     'the layers are stilled in one place, through data-still, not also by a media query');
-  for (const layer of ['wave-layer', 'swell-layer', 'mountain-layer', 'studio-layer', 'matrix-rain'])
-    assert.match(CSS, new RegExp(':root\\[data-still\\] \\.' + layer + '\\b'), layer);
+  for (const layer of ['wave-layer-far', 'swell-layer'])
+    assert.match(CSS, new RegExp(':root\\[data-still\\] \\.' + layer + '\\{ animation-play-state:paused'), layer);
 });
 
-test('the switch is a labelled pair of buttons, and the choice is a PREFS row', () => {
-  assert.match(APP, /role="group" aria-labelledby="tpMotionLabel"/);
-  assert.match(APP, /class="motion-opt[^"]*" data-motion="\$\{v\}" aria-pressed=/);
+// Still means stopped, not gone: the boats, gondolas, rain and hatch stay.
+test('nothing is hidden when look animations are still', () => {
+  const rules = [...CSS.matchAll(/([^{}]*\[data-still\][^{}]*)\{([^}]*)\}/g)];
+  assert.ok(rules.length >= 3);
+  for (const [, sel, body] of rules)
+    assert.ok(!/display:\s*none|visibility:\s*hidden|opacity:\s*0\b/.test(body), sel.trim() + ' hides it');
+});
+
+test('the gondolas start with both cabins in view', () => {
+  const t0 = Number(/_drawGondolas\.t=(\d+);/.exec(APP)[1]);
+  const along = [t0 / 22000, 1.5 - t0 / 22000].map(p => ((p % 1) + 1) % 1);
+  for (const p of along) assert.ok(p > 0.05 && p < 0.95, String(along));
+  assert.ok(Math.abs(along[0] - along[1]) > 0.2, 'apart, not overlapping: ' + along);
+});
+
+test('one button beside the Look settings cog, and the choice is a PREFS row, not map JSON', () => {
+  assert.match(APP, /data-cog="look" title="Look settings \(JSON\)">\\u2699<\/button>\n\s*<button class="tp-motion" type="button">/);
+  assert.ok(!/motion-opt|tpMotionLabel/.test(APP + CSS), 'the old section is gone');
   assert.match(APP, /key:'mindspark:lookMotion'/);
+  assert.ok(!/motion/.test(JSON.stringify(extractConst('LOOK_CONFIG_DEFAULTS'))), 'a personal choice, never saved into a shared map');
+});
+
+test('the button says what holds the looks still', () => {
+  const { lookMotionButtonState: s } = loadFns(['lookMotionButtonState']);
+  assert.deepEqual(s(true, false), { pressed: true, paused: false, label: 'Look animations: on' });
+  assert.deepEqual(s(false, false), { pressed: false, paused: true, label: 'Look animations: off' });
+  assert.deepEqual(s(true, true), { pressed: true, paused: true, label: 'Look animations: off, because your device asks for less motion' });
+  assert.equal(s(false, true).label, 'Look animations: off');
 });
 
 test('the badge marks exactly the looks whose scenery moves', () => {

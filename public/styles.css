@@ -2921,11 +2921,11 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
 }
 @keyframes matrixFall1{ 0%{transform:translateY(-32%)} 100%{transform:translateY(32%)} }
 @keyframes matrixFall2{ 0%{transform:translateY(-44%)} 100%{transform:translateY(44%)} }
-/* data-still: look animations off, or the device asks for less motion (app.js). */
+/* data-still: look animations off, or the device asks for less motion (app.js).
+   The rain canvas keeps its last frame; the backdrop pauses with it. */
 :root[data-still][data-look="matrix"] .stage::before, :root[data-still][data-look="matrix"] .stage::after{animation-play-state:paused}
 .matrix-rain{ position:absolute; inset:0; pointer-events:none; z-index:0; overflow:hidden; }
 .matrix-rain-canvas{ display:block; width:100%; height:100%; }
-:root[data-still] .matrix-rain{ display:none }
 :root[data-look="matrix"] .nodebar{
   border-radius:4px;
   border:1px solid var(--accent);
@@ -3377,11 +3377,20 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
   }
   /* Cog beside a section label - opens that section's JSON settings. */
   .theme-panel-large .tp-label{ display:flex; align-items:center; gap:6px; }
-  .theme-panel-large .tp-cog{
+  .theme-panel-large .tp-cog, .theme-panel-large .tp-motion{
     background:none; border:none; cursor:pointer; padding:0 2px; line-height:1;
     font-size:12px; color:var(--ink-soft); opacity:.7;
   }
-  .theme-panel-large .tp-cog:hover{ opacity:1; color:var(--accent-text); }
+  .theme-panel-large .tp-cog:hover, .theme-panel-large .tp-motion:hover{ opacity:1; color:var(--accent-text); }
+  /* Look animations on: the accent, like the badges on the looks it moves.
+     Off or held still by the device: struck through and faded. */
+  .theme-panel-large .tp-motion{ font-size:13px; color:var(--accent-text); opacity:.9; }
+  .theme-panel-large .tp-motion.paused{ color:var(--ink-soft); opacity:.5; text-decoration:line-through; }
+  /* A finger needs more than the glyph: a larger hit area, same look. */
+  @media (pointer:coarse){
+    .theme-panel-large .tp-cog, .theme-panel-large .tp-motion{ padding:8px 7px; margin:-8px -3px; }
+  }
+  .theme-panel-large .tp-motion:focus-visible, .theme-panel-large .tp-cog:focus-visible{ outline:2px solid var(--accent); outline-offset:1px; border-radius:3px; }
   /* Explanatory line and inline error inside a .var-form card. */
   .var-form .vf-hint{
     font-size:12px; line-height:1.5; color:var(--ink-soft); margin:-2px 0 12px;
@@ -4653,13 +4662,13 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
   /* ===== Display-size (UI scale) control in theme panel ===== */
   .theme-panel .tp-hint{ font-weight:400; text-transform:none; letter-spacing:0; color:var(--ink-soft); font-size:10.5px; margin-left:6px; }
   .theme-panel .tp-scale{ display:flex; flex-wrap:wrap; gap:6px; }  /* one row; wraps only on a phone */
-  .theme-panel .scale-opt, .theme-panel .motion-opt{
+  .theme-panel .scale-opt{
     flex:1 0 auto; min-width:54px; padding:5px 6px; white-space:nowrap; border:1px solid var(--chrome-edge); border-radius:8px;
     background:var(--node-bg); color:var(--ink); cursor:pointer;
     font-family:var(--sans); font-size:12.5px; font-weight:600;
   }
-  .theme-panel .scale-opt:hover, .theme-panel .motion-opt:hover{ background:var(--hover); }
-  .theme-panel .scale-opt.active, .theme-panel .motion-opt.active{ background:var(--accent); color:var(--accent-fg, #fff); border-color:var(--accent); }
+  .theme-panel .scale-opt:hover{ background:var(--hover); }
+  .theme-panel .scale-opt.active{ background:var(--accent); color:var(--accent-fg, #fff); border-color:var(--accent); }
 
   /* ===== Version history panel ===== */
   .hist-panel{ position:fixed; top:64px; right:18px; width:320px; max-height:70vh; z-index:60;
@@ -5654,11 +5663,12 @@ input, textarea, select{
   }
 }
 /* Look animations still: off in the theme panel, or the device asks for less
-   motion. app.js sets data-still for both (lookStill()). */
-:root[data-still] .wave-layer,:root[data-still] .wave-layer-mid,:root[data-still] .wave-layer-far{ display:none !important; }
-:root[data-still] .swell-layer{ display:none !important; }
-:root[data-still] .mountain-layer{ display:none !important; }
-:root[data-still] .studio-layer{ display:none !important; }
+   motion. app.js sets data-still for both (lookStill()). The scenery stays and
+   stops where it is: the sailboat's keyframes pause (from the first frame on
+   a still start, where every hull already sits on its wave), and the canvas
+   looks keep their last frame (_fxDrawStill draws one when they start still). */
+:root[data-still] .wave-layer,:root[data-still] .wave-layer-mid,:root[data-still] .wave-layer-far{ animation-play-state:paused !important; }
+:root[data-still] .swell-layer{ animation-play-state:paused !important; }
 .bp-panel:focus{ outline:none; }
 .bp-task-wrap{ margin:10px 0 6px; padding:0 14px; }
 .bp-task-label{ font-size:11px; opacity:.6; margin-bottom:2px; }
