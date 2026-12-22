@@ -17511,13 +17511,20 @@ let _fxEl=null, _fxEls=[], _fxLayers=null;
 let _fxCanvas=null, _fxCtx=null, _fxRaf=null, _fxW=0, _fxH=0;
 let _fxPausedUntil=0, _fxResizeTimer=null, _fxResizeObs=null;
 let _fxDraw=null, _fxOnAlloc=null, _fxOnStop=null, _fxColorVar='', _fxColor='';
-let _fxReducedQ=null, _fxLast=0, _fxMinGap=0;
+let _fxReducedQ=null, _fxLast=0, _fxMinGap=0, _fxVisible=true, _fxSeen=null;
+// A capped look's frames arrive a display frame apart, give or take a
+// millisecond or two. Without some slack, one that comes a hair early waits a
+// whole extra frame: a 15 fps cap ran at 13.
+const FX_CAP_SLACK_MS=4;
 const _MATRIX_CHARS='ﾊﾐﾋｰｳｼﾅﾓﾆｻﾜﾂｵﾘｱﾎﾃﾏﾐｶｷﾑﾕﾗｾﾈｽﾀﾇﾍｦｧｨｩｪｫｬｭｮｯｰｱｲｳｴｵｶｷｸｹｺｻ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 let _matrixCols=null;
+const _matrixShine=[];   // reused every frame: column, row, column, row...
 const CANVAS_FX = {
   'matrix-rain': { canvasClass:'matrix-rain-canvas', colorVar:'--accent', draw:_drawMatrixRain,
                    onAlloc:_allocMatrixCols, onStop:function(){ _matrixCols=null; } },
-  'mountain-layer': { canvasClass:'mountain-layer-canvas', colorVar:'--line', draw:_drawGondolas },
+  // 60, not lower: a cabin crosses the stage in 22 s, and at 30 it would
+  // visibly step. The cap only stops a 120 or 144 Hz display drawing it twice as often.
+  'mountain-layer': { canvasClass:'mountain-layer-canvas', colorVar:'--line', draw:_drawGondolas, fps:60 },
   // fps: an optional frame cap. The hatch moves under 0.2 px per frame even at
   // 15 fps, so drawing its ~270 full-height lines at 60-120 Hz painted the same
   // picture several times over.
@@ -17574,9 +17581,11 @@ function _fxFrame(now){
   if(!_fxDraw || !_fxCtx){ _fxRaf=null; return; }
   // Reduced motion: the layer is hidden in CSS, so the loop stops rather than
   // waking every frame to do nothing; _fxReducedChanged restarts it.
-  if(_fxReducedQ && _fxReducedQ.matches){ _fxRaf=null; return; }
+  // Same when the layer is not on screen at all (hidden with the stage, or
+  // scrolled away): _fxIntersect restarts it.
+  if(!_fxShouldRun()){ _fxRaf=null; return; }
   if(now < _fxPausedUntil){ _fxRaf=requestAnimationFrame(_fxFrame); return; }
-  if(_fxMinGap && _fxLast && now - _fxLast < _fxMinGap){ _fxRaf=requestAnimationFrame(_fxFrame); return; }
+  if(_fxMinGap && _fxLast && now - _fxLast < _fxMinGap - FX_CAP_SLACK_MS){ _fxRaf=requestAnimationFrame(_fxFrame); return; }
   // A long gap (a hidden tab) is clamped so nothing jumps; a capped look's
   // ordinary gap is longer than an uncapped frame, so its clamp is too.
   const dt=Math.min(_fxMinGap ? 2*_fxMinGap : 33, now - (_fxLast||now));
@@ -17608,19 +17617,35 @@ function _startFxCanvas(spec){
     _fxResizeObs.observe(stage);
   }
   window.addEventListener('resize', _fxResize);
+  if(_fxSeen) _fxSeen.disconnect();
+  _fxVisible=true;
+  if(window.IntersectionObserver){
+    _fxSeen=new IntersectionObserver(_fxIntersect);
+    _fxSeen.observe(_fxEl);
+  }
   if(!_startFxCanvas._colorObs){
     _startFxCanvas._colorObs=new MutationObserver(()=>_fxUpdateColor());
     _startFxCanvas._colorObs.observe(document.documentElement, {attributes:true, attributeFilter:['data-theme','style']});
   }
   if(_fxRaf){ cancelAnimationFrame(_fxRaf); _fxRaf=null; }
   _fxLast=0; _fxPausedUntil=0;
-  if(!_fxReducedQ.matches) _fxRaf=requestAnimationFrame(_fxFrame);
+  if(_fxShouldRun()) _fxRaf=requestAnimationFrame(_fxFrame);
 }
-// The OS setting flipped while a look runs: stop, or pick the loop back up.
+function _fxShouldRun(){
+  return _fxVisible && !(_fxReducedQ && _fxReducedQ.matches);
+}
+// The OS setting flipped, or the layer came into or out of view: stop, or
+// pick the loop back up.
 function _fxReducedChanged(){
   if(!_fxDraw) return;
-  if(_fxReducedQ && _fxReducedQ.matches){ if(_fxRaf){ cancelAnimationFrame(_fxRaf); _fxRaf=null; } return; }
+  if(!_fxShouldRun()){ if(_fxRaf){ cancelAnimationFrame(_fxRaf); _fxRaf=null; } return; }
   if(!_fxRaf){ _fxLast=0; _fxRaf=requestAnimationFrame(_fxFrame); }
+}
+function _fxIntersect(entries){
+  const e=entries[entries.length-1];
+  if(!e) return;
+  _fxVisible=e.isIntersecting;
+  _fxReducedChanged();
 }
 function _stopFxCanvas(){
   if(_fxRaf){ cancelAnimationFrame(_fxRaf); _fxRaf=null; }
@@ -17628,6 +17653,8 @@ function _stopFxCanvas(){
   if(_fxOnStop) _fxOnStop();
   if(_fxResizeTimer){ clearTimeout(_fxResizeTimer); _fxResizeTimer=null; }
   if(_fxResizeObs){ _fxResizeObs.disconnect(); _fxResizeObs=null; }
+  if(_fxSeen){ _fxSeen.disconnect(); _fxSeen=null; }
+  _fxVisible=true;
   window.removeEventListener('resize', _fxResize);
   _fxDraw=null; _fxOnAlloc=null; _fxOnStop=null;
   _fxColorVar=''; _fxColor=''; _fxMinGap=0;
@@ -17748,7 +17775,8 @@ function _drawStudio(ctx, w, h, dt){
   ctx.clearRect(0,0,w,h);
   _drawStudio.t += dt;
   const t=_drawStudio.t;
-  const ink=_fxColor||getComputedStyle(document.documentElement).getPropertyValue('--ink').trim()||'#6b6660';
+  // _fxColor is read on start and on theme changes; never style per frame.
+  const ink=_fxColor||'#6b6660';
   ctx.strokeStyle=ink; ctx.lineWidth=1;
   // Ink pulse: a faint breath every ~40s, peaking below the static 12%.
   ctx.globalAlpha=0.08 + 0.02*Math.sin(t*0.00016);
@@ -17784,6 +17812,7 @@ function _drawMatrixRain(ctx, w, h, dt){
   ctx.textAlign='center';
   ctx.textBaseline='top';
   const accent=_fxColor||'#39ff88';
+  let longest=0;
   for(const col of _matrixCols){
     col.y+=col.speed*dt*0.065;
     if(col.y - col.len*14 > h+24){
@@ -17793,30 +17822,51 @@ function _drawMatrixRain(ctx, w, h, dt){
       col.chars=Array.from({length:col.len},()=>_MATRIX_CHARS[Math.floor(Math.random()*_MATRIX_CHARS.length)]);
       col.x=(Math.floor(col.x/16)+0.5)*16 + (Math.random()*4-2);
     }
-    for(let i=0;i<col.len;i++){
+    if(col.len>longest) longest=col.len;
+  }
+  // Drawn a row of the trail at a time: a glyph's fade depends only on how far
+  // down its trail it is, so each row needs one alpha, fill and shadow change
+  // instead of one per glyph. The few bright glyphs and the heads come after,
+  // glowing; the trail never needs a shadow. Rows fade out by the 14th, and
+  // the ones past that are not drawn at all.
+  const shine=_matrixShine; shine.length=0;
+  ctx.shadowBlur=0;
+  ctx.fillStyle=accent;
+  for(let i=1;i<longest;i++){
+    const alpha=0.58 - i*0.042;
+    if(alpha<=0) break;
+    ctx.globalAlpha=alpha;
+    for(const col of _matrixCols){
+      if(i>=col.len) continue;
       const y=col.y - i*14;
       if(y< -14 || y> h) continue;
-      const isHead=i===0;
-      let ch=col.chars[i];
-      if(!isHead && Math.random()<0.012) ch=col.chars[i]=_MATRIX_CHARS[Math.floor(Math.random()*_MATRIX_CHARS.length)];
-      const alpha=isHead?0.96: Math.max(0, 0.58 - i*0.042);
-      ctx.globalAlpha=alpha;
-      if(isHead){
-        ctx.fillStyle='#ffffff';
-        ctx.shadowColor=accent;
-        ctx.shadowBlur=12;
-      } else {
-        const shine=i>1 && i<4 && Math.random()<0.06;
-        ctx.fillStyle=shine?'#c8ffce':accent;
-        ctx.shadowColor=shine?accent:'transparent';
-        ctx.shadowBlur=shine?7:0;
-      }
-      ctx.fillText(ch, col.x, y);
-      ctx.shadowBlur=0;
+      if(Math.random()<0.012) col.chars[i]=_MATRIX_CHARS[Math.floor(Math.random()*_MATRIX_CHARS.length)];
+      if(i>1 && i<4 && Math.random()<0.06){ shine.push(col, i); continue; }
+      ctx.fillText(col.chars[i], col.x, y);
     }
   }
+  ctx.shadowColor=accent;
+  if(shine.length){
+    ctx.fillStyle='#c8ffce';
+    ctx.shadowBlur=7;
+    for(let k=0;k<shine.length;k+=2){
+      const col=shine[k], i=shine[k+1];
+      ctx.globalAlpha=0.58 - i*0.042;
+      ctx.fillText(col.chars[i], col.x, col.y - i*14);
+    }
+    shine.length=0;
+  }
+  ctx.fillStyle='#ffffff';
+  ctx.shadowBlur=12;
+  ctx.globalAlpha=0.96;
+  for(const col of _matrixCols){
+    if(col.y< -14 || col.y> h) continue;
+    ctx.fillText(col.chars[0], col.x, col.y);
+  }
+  ctx.shadowBlur=0;
   ctx.globalAlpha=1;
 }
+
 function _syncLookFx(){
   const layers = LOOK_FX[document.documentElement.getAttribute('data-look')||'office'] || null;
   if(layers === _fxLayers) return;               // nothing to do on most look changes
