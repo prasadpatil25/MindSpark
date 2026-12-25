@@ -48,7 +48,7 @@ function loop({ reduced = false, fps, observer, onDisconnect } = {}) {
 }
 
 describe('the animated-look frame loop', () => {
-  test('the Studio look is capped, and the gondolas and the rain are not', () => {
+  test('every canvas look is capped, each at the lowest rate that still flows', () => {
     // The registry names draw functions, so read the rows rather than evaluate it.
     const src = APP.slice(APP.indexOf('const CANVAS_FX = {'), APP.indexOf('\n};', APP.indexOf('const CANVAS_FX = {')));
     const row = k => src.slice(src.indexOf("'" + k + "'"), src.indexOf('}', src.indexOf("'" + k + "'")));
@@ -57,7 +57,8 @@ describe('the animated-look frame loop', () => {
     // A cabin crosses the stage in 22 s; capped below 60 it would visibly step.
     // At 60 the cap only spares a 120 or 144 Hz display.
     assert.equal(Number((row('mountain-layer').match(/fps:(\d+)/) || [])[1]), 60);
-    assert.doesNotMatch(row('matrix-rain'), /fps:/);
+    // The rain had no cap: the dearest look to draw, and twice as dear at 120 Hz.
+    assert.equal(Number((row('matrix-rain').match(/fps:(\d+)/) || [])[1]), 30);
   });
 
   test('a capped look draws at its rate, and its motion keeps real time', () => {
@@ -103,6 +104,14 @@ describe('the animated-look frame loop', () => {
     const l = loop({ observer: () => {}, onDisconnect: () => { gone = true; } });
     l.context._stopFxCanvas();
     assert.ok(gone);
+  });
+
+  test('a 30 fps cap draws 30 a second whatever the display runs at', () => {
+    for (const hz of [60, 120, 144]) {
+      const l = loop({ fps: 30 });
+      for (let t = 0; t <= 1000; t += 1000 / hz) l.frame(t);
+      assert.ok(l.draws >= 28 && l.draws <= 32, hz + ' Hz drew ' + l.draws);
+    }
   });
 
   test('an uncapped look draws every frame', () => {

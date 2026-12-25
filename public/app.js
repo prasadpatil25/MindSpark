@@ -17434,7 +17434,9 @@ const _MATRIX_CHARS='ﾊﾐﾋｰｳｼﾅﾓﾆｻﾜﾂｵﾘｱﾎﾃﾏﾐ�
 let _matrixCols=null;
 const _matrixShine=[];   // reused every frame: column, row, column, row...
 const CANVAS_FX = {
-  'matrix-rain': { canvasClass:'matrix-rain-canvas', colorVar:'--accent', draw:_drawMatrixRain,
+  // 30: a column falls 1 to 4 px per frame at that rate, so it still flows, for
+  // about two thirds of the work at 60 Hz and far less on a 120 or 144 Hz display.
+  'matrix-rain': { canvasClass:'matrix-rain-canvas', colorVar:'--accent', draw:_drawMatrixRain, fps:30,
                    onAlloc:_allocMatrixCols, onStop:function(){ _matrixCols=null; } },
   // 60, not lower: a cabin crosses the stage in 22 s, and at 30 it would
   // visibly step. The cap only stops a 120 or 144 Hz display drawing it twice as often.
