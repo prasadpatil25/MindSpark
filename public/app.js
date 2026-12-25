@@ -1928,6 +1928,8 @@ function positionPopup(pop, anchor, opts){
 
 /* ---------- app state ---------- */
 let map=null;                 // current map {id,title,color,rootId,nodes:{}}
+let _pres=null;               // {order, idx, mapId} while presenting; up here because render() and hiddenSet() read it
+let _branchesOpen=false;      // true inside withBranchesOpen(); here for the same reason
 // True while viewing a shared (read-only) map; see ASYNC SHARING. Declared up
 // here, not beside the sharing code, because the boot-time applyUiLayout()
 // reads it: the split layout opens the markdown pane, and toggleMdMode() checks
@@ -3404,6 +3406,7 @@ function announceSelection(id){
 }
 
 function render(){
+  if(!_branchesOpen && presentingMap()) return withBranchesOpen(render);
   // The Build Prompt panel is bound to one map. Switching maps (or closing the
   // map) leaves it showing the previous map's branch, and select() cannot catch
   // that because the same node ids are usually valid in both maps.
@@ -4835,7 +4838,7 @@ function hiddenSet(){
   const seen=new Set();   // a loop can never recurse forever (see repairTree)
   const walk=(id, hide)=>{
     if(seen.has(id)) return; seen.add(id);
-    const newHide = hide || !!map.nodes[id]?.collapsed;
+    const newHide = hide || (!_pres && !!map.nodes[id]?.collapsed);   // a presentation shows every branch
     const kids=idx[id]; if(!kids) return;
     for(const c of kids){ if(newHide) h.add(c); walk(c, newHide); }
   };
@@ -5695,6 +5698,7 @@ function treeLayoutOpts(name, hGap, vGap){
 
 function autoLayout(noRender){
   if(!map) return;
+  if(!_branchesOpen && presentingMap()) return withBranchesOpen(()=>autoLayout(noRender));
   const _prevCI=_ci; _ci=buildChildIndex();   // O(1) childrenOf for the whole layout
   // Snapshot current positions before anything below moves them - used to FLIP-animate
   // into the new layout once it's rendered (see flipAnimateNodes), so "tidy layout" and
@@ -5749,7 +5753,8 @@ function autoLayout(noRender){
   } else {
     _treeTableCellSizes = null;
   }
-  if(!noRender){ render(); scheduleSave(); flipAnimateNodes(_beforePos); }
+  // Laying a map out to present it is not an edit, so it is not a save either.
+  if(!noRender){ render(); if(!_branchesOpen) scheduleSave(); flipAnimateNodes(_beforePos); }
   } finally { _ci=_prevCI; }
 }
 
@@ -11916,18 +11921,33 @@ function llmRefusalNote(refusal){
 /* ============================================================
    Presentation mode - step through the map one node at a time.
    ============================================================ */
-let _pres = null;   // {order, idx, collapsed} while presenting
+// Is the map on screen being presented? Opening another map ends it.
+function presentingMap(){
+  if(_pres && (!map || map.id!==_pres.mapId)) closePresentation();
+  return !!_pres;
+}
+// Lay out or draw with every branch open. A presentation walks the whole map, but
+// which branches are closed is the user's: the flags are back before this returns,
+// so nothing that reads the map later (a save, a live session, undo) sees it
+// expanded. They used to stay open until the end, and closing the tab before that
+// kept whatever autosave had written: a map with every branch open.
+function withBranchesOpen(fn){
+  if(_branchesOpen) return fn();
+  const shut=Object.values(map.nodes).filter(n=>n.collapsed);
+  _branchesOpen=true;
+  shut.forEach(n=>{ n.collapsed=false; });
+  try{ return fn(); }
+  finally{ shut.forEach(n=>{ n.collapsed=true; }); _branchesOpen=false; }
+}
 function startPresentation(){
   if(!map || !map.nodes[map.rootId]){ toast('Open a map first'); return; }
+  if(presentingMap()) return;
   document.querySelectorAll('.export-pop').forEach(p=>p.remove());
-  // Expand everything so the whole map is walkable; remember what to restore.
-  const wasCollapsed = Object.keys(map.nodes).filter(id=>map.nodes[id].collapsed);
-  wasCollapsed.forEach(id=>map.nodes[id].collapsed=false);
   // Depth-first order from the root → walks branch by branch.
   const order=[];
   const walk=id=>{ order.push(id); childrenOf(id).forEach(walk); };
   withChildIndex(()=>walk(map.rootId));
-  _pres={ order, idx:0, collapsed:wasCollapsed };
+  _pres={ order, idx:0, mapId:map.id };
   document.body.classList.add('presenting');
   autoLayout();
   const bar=document.createElement('div');
@@ -11971,15 +11991,17 @@ function presGo(i){
     bar.querySelector('.pres-next').disabled = i===_pres.order.length-1;
   }
 }
-function endPresentation(){
-  if(!_pres) return;
+// Take the presentation down without drawing: render() calls this too.
+function closePresentation(){
+  _pres=null;
   document.removeEventListener('keydown', presKey, true);
   document.querySelectorAll('.pres-bar').forEach(b=>b.remove());
   document.querySelectorAll('.node.pres-current').forEach(el=>el.classList.remove('pres-current'));
   document.body.classList.remove('presenting');
-  // Restore collapse state (presentation never persists changes).
-  (_pres.collapsed||[]).forEach(id=>{ if(map.nodes[id]) map.nodes[id].collapsed=true; });
-  _pres=null;
+}
+function endPresentation(){
+  if(!_pres) return;
+  closePresentation();
   autoLayout(); fit();
 }
 
