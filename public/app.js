@@ -3231,7 +3231,25 @@ function _syncScholarRuler(){
 }
 
 
+// While the canvas is panned or zoomed it is its own compositor layer, so a frame
+// moves a finished picture. Without one the browser painted every topic and its
+// shadow again each time: 167 ms a frame with 400 topics in view, against 17 ms.
+// Not permanent (it once was): a kept layer is scaled as a picture, so text would
+// stay soft after a zoom. Letting go once the canvas rests draws it sharp again.
+// Every movement goes through applyView(), and a single call (a fit, a map being
+// opened) is not a movement: the layer starts with the second in quick succession.
+const CANVAS_REST_MS=180;
+let _canvasMovedAt=-Infinity, _canvasRestTimer=0;
+function markCanvasMoving(){
+  const now=performance.now(), moving=now-_canvasMovedAt<250;
+  _canvasMovedAt=now;
+  if(!moving && !_canvasRestTimer) return;
+  if(!_canvasRestTimer) viewport.style.willChange='transform';
+  clearTimeout(_canvasRestTimer);
+  _canvasRestTimer=setTimeout(()=>{ _canvasRestTimer=0; viewport.style.willChange=''; }, CANVAS_REST_MS);
+}
 function applyView(){
+  markCanvasMoving();
   viewport.style.transform=`translate(${view.x}px,${view.y}px) scale(${view.k})`;
   _syncPanLayer();
   _syncScholarRuler();
@@ -4845,15 +4863,34 @@ function balanceRootSides(){
 // FLIP-animates nodes from their pre-layout positions (captured in `before`, {id:{x,y}})
 // to wherever autoLayout() just placed them. Used after tidy layout / collapse-expand-all
 // / any autoLayout() re-render, so the map eases into its new shape instead of jumping.
-function flipAnimateNodes(before){
-  if(!before || document.body.classList.contains('node-dragging')) return;
-  if(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  const toAnimate=[];
-  document.querySelectorAll('.node[data-id]').forEach(el=>{
-    const id=el.dataset.id, b=before[id], n=map && map.nodes[id];
-    if(!b || !n) return;                     // brand-new node, or map gone: nothing to FLIP from
+// Which nodes slide, and from how far: those that moved and are in `area` (the
+// part of the map on screen) before or after. A slide nobody can see still cost a
+// style and layout pass per node. None at all when more than `max` would: then the
+// slide is what makes the edit feel slow, and half a map sliding looks broken.
+const FLIP_MAX_NODES=120;
+function flipMoves(before, nodes, area, max){
+  const inArea=(p, n)=>p.x<area.x+area.w && p.x+(n.w||120)>area.x && p.y<area.y+area.h && p.y+(n.h||40)>area.y;
+  const out=[];
+  for(const id in nodes){
+    const b=before[id], n=nodes[id];
+    if(!b) continue;                                   // brand-new node: nothing to FLIP from
     const dx=b.x-n.x, dy=b.y-n.y;
-    if(Math.abs(dx)<0.5 && Math.abs(dy)<0.5) return;   // negligible/no movement
+    if(Math.abs(dx)<0.5 && Math.abs(dy)<0.5) continue;   // negligible/no movement
+    if(!inArea(b, n) && !inArea(n, n)) continue;
+    out.push({id, dx, dy});
+    if(out.length>max) return [];
+  }
+  return out;
+}
+function flipAnimateNodes(before){
+  if(!before || !map || document.body.classList.contains('node-dragging')) return;
+  if(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const {w:SW,h:SH}=_stageSize();
+  const area={ x:-view.x/view.k, y:-view.y/view.k, w:SW/view.k, h:SH/view.k };
+  const toAnimate=[], hidden=hiddenSet(), shown={};
+  for(const id in map.nodes) if(!hidden.has(id)) shown[id]=map.nodes[id];
+  flipMoves(before, shown, area, FLIP_MAX_NODES).forEach(({id, dx, dy})=>{
+    const el=_nodeEls.get(id); if(!el) return;
     el.style.transition='none';
     // rotate(var(--tilt,0deg)) keeps a sketch card's tilt through the slide;
     // for every other style --tilt is unset and this is a no-op rotate(0).
@@ -5712,7 +5749,6 @@ function autoLayout(noRender){
   } else {
     _treeTableCellSizes = null;
   }
-  if(!noRender){ render(); scheduleSave(); flipAnimateNodes(_beforePos); } return;
   if(!noRender){ render(); scheduleSave(); flipAnimateNodes(_beforePos); }
   } finally { _ci=_prevCI; }
 }
