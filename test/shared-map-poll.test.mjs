@@ -8,7 +8,7 @@
 //    and goes back to 5 s on any change.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { handleCollabHttp, storeSnapshot } from '../worker/collab-http.js';
+import { handleCollabHttp, storeSnapshot, storeSnapshotPart } from '../worker/collab-http.js';
 import { loadFns, extractConst } from './helpers/load-app-fns.mjs';
 
 function room(entries = {}) {
@@ -57,6 +57,49 @@ describe('the room answers "unchanged" without the map', () => {
     const open = room({ snapshot: { title: 'A' } });
     assert.equal((await handleCollabHttp(open, {}, req('GET', '?since=abc'))).status, 200);
     assert.equal((await handleCollabHttp(open, {}, req('GET', '?since='))).status, 200);
+  });
+});
+
+// A live session and a published link share the room. The session stores a large
+// map in parts, and viewers were sent the parts record as if it were the map.
+describe('a map a live session stored in parts, read over HTTP', () => {
+  const big = { title: 'Big', rootId: 'a', nodes: { a: { id: 'a', text: 'root' } } };
+  async function inParts() {
+    const s = room({ editToken: 'tok' });
+    const text = JSON.stringify({ t: 'snapshot', map: big }), h = text.length >> 1;
+    await storeSnapshotPart(s, 'p', { t: 'part', k: 'snapshot', id: 'z', i: 0, n: 2, d: text.slice(0, h) });
+    assert.equal(await storeSnapshotPart(s, 'p', { t: 'part', k: 'snapshot', id: 'z', i: 1, n: 2, d: text.slice(h) }), true);
+    return s;
+  }
+  const parts = s => [...s.mem.keys()].filter(k => k.startsWith('snapPart:'));
+
+  test('GET answers with the map', async () => {
+    assert.deepEqual((await handleCollabHttp(await inParts(), {}, req('GET'))).body, big);
+  });
+  test('PATCH edits that map, and the parts it replaces go', async () => {
+    const s = await inParts();
+    const r = await handleCollabHttp(s, {}, req('PATCH', '', { ops: [{ t: 'node', id: 'b', n: { id: 'b', parent: 'a' } }] }));
+    assert.deepEqual(Object.keys(r.body.map.nodes), ['a', 'b']);
+    assert.deepEqual(s.mem.get('snapshot'), r.body.map);
+    assert.deepEqual(parts(s), []);
+  });
+  test('PUT replaces it and leaves no parts behind', async () => {
+    const s = await inParts();
+    assert.equal((await handleCollabHttp(s, {}, req('PUT', '', { title: 'C', nodes: {} }))).status, 200);
+    assert.deepEqual(parts(s), []);
+  });
+  test('a part that is missing is an error, never an empty map to write over', async () => {
+    const s = await inParts();
+    s.mem.delete(parts(s)[1]);
+    const before = structuredClone(s.mem.get('snapshot'));
+    await assert.rejects(handleCollabHttp(s, {}, req('PATCH', '', { ops: [{ t: 'node', id: 'b', n: { id: 'b' } }] })));
+    assert.deepEqual(s.mem.get('snapshot'), before);
+  });
+  test('nobody can write a parts record over HTTP', async () => {
+    const s = room({ editToken: 'tok', snapshot: big });
+    assert.equal((await handleCollabHttp(s, {}, req('PUT', '', { __parts: 3, id: 'x' }))).status, 400);
+    await handleCollabHttp(s, {}, req('PATCH', '', { ops: [{ t: 'meta', k: '__parts', v: 3 }] }));
+    assert.deepEqual(s.mem.get('snapshot'), big);
   });
 });
 
