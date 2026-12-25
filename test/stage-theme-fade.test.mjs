@@ -1,8 +1,10 @@
 // The stage must change colour in one piece when the theme changes.
 //
-// styles.css transitions background-color over 0.3s on .stage (and the other
-// theme surfaces) but a background-image cannot interpolate: a gradient takes
-// the new theme in a single step. Those two facts only coexist peacefully
+// It does, now that nothing holding the map fades to a new theme (last test
+// below). While styles.css still faded .stage over 0.3s, how a look painted its
+// background mattered too, and those checks stay so a fade could come back safely:
+// a background-image cannot interpolate, so a gradient takes the new theme in a
+// single step while background-color crosses to it. Those two facts only coexist peacefully
 // while the gradients are either translucent textures - which ride on top of
 // whatever the fading colour currently is - or an opaque paint covering the
 // whole stage, which hides the fade entirely.
@@ -104,5 +106,17 @@ describe('the stage takes a theme change in one piece', () => {
     assert.ok(!hasHole(bands),
       'the band tile must be opaque, or the paper under it fades while the lid above it snaps:\n  ' + bands);
     assert.match(bands, /var\(--paper\)/, 'the band tile should carry the paper colour itself');
+  });
+
+  // Text colour is inherited, so a fade on any of these restyled every topic on
+  // every frame: 400 topics got 5 frames in half a second, and get 26 without it.
+  test('the topics, the lines and what holds them take a new theme at once', () => {
+    const holds = /^(html|body|:root|\.app|\.stage|#viewport|#edges( path)?|\.node|\.topbar|\.side)$/;
+    const bad = RULES.flatMap(r => r.sel.split(',').map(s => s.trim())
+      .filter(s => holds.test(s.split(/\s+/).slice(-2).join(' ')) || holds.test(s.split(/\s+/).pop()))
+      .map(s => [s, decls(r.body).transition || '']))
+      .filter(([, t]) => /color|shadow|stroke|fill|\ball\b|^\s*\.?\d/.test(t));
+    assert.deepEqual(bad, []);
+    assert.match(decls(RULES.find(r => r.sel === '.node:hover').body).transition, /box-shadow/, 'hover still eases in');
   });
 });
