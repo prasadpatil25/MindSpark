@@ -1016,7 +1016,6 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
   body.md-mode #mdPane{width:var(--md-w,40vw)}
   body:not(.md-mode) #mdPane{border-right-width:0}   /* a closed pane must be 0 wide, not 1px of border - see #outlinePane */
   body.md-resizing #mdPane{transition:none}                            /* no easing while dragging the divider */
-  @media (prefers-reduced-motion: reduce){ #mdPane{transition:none} }
   #mdPane .md-head{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line);font-size:12px;font-weight:600;color:var(--ink-soft)}
   #mdPane .md-pos{margin-left:auto;font-size:11px;font-weight:400;color:var(--ink-soft);font-variant-numeric:tabular-nums}
   /* markdown editor formatting toolbar */
@@ -5607,6 +5606,24 @@ input, textarea, select{
   .overview, .zoom-val, .zoom-row button,
   input, textarea, select{
     transition: none !important;
+  }
+}
+/* Everything else that slides, grows, turns or blinks. The colour fades are above,
+   and the sidebar, the canvas, the Zen toolbar and the rail's popups are handled
+   beside their own rules. Plain opacity fades of a dialog or a menu stay: nothing
+   moves. !important because the layouts restate these transitions with stronger
+   selectors. test/reduced-motion.test.mjs fails when a new one is missed. */
+@media (prefers-reduced-motion: reduce){
+  .node, .node .handle, .breadcrumb, .toast, .search-wrap, .overview-toggle,
+  .collab-cursor, #mdPane, #outlinePane, #outlinePane .ol-twist,
+  #mapList .folder-row .ol-twist, .login-token > summary::before,
+  .donate-amt, .donate-provider{
+    transition:none !important;
+  }
+  .theme-panel-large .tp-grid.tp-scroll-row{ scroll-behavior:auto; }
+  .node.link-source, .save-pill.saving .ring,
+  :root[data-look="matrix"] .breadcrumb .bc-crumb.current::after{
+    animation:none !important;
   }
 }
 /* Look animations still: off in the theme panel, or the device asks for less

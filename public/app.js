@@ -19326,7 +19326,7 @@ $('#themeBtn').onclick=(e)=>{
       ev.preventDefault();
       const card=row.querySelector('.theme-opt');
       const step=((card?card.offsetWidth:160)+4)*4;
-      row.scrollBy({left: Math.sign(ev.deltaY)*step, behavior:'smooth'});
+      row.scrollBy({left: Math.sign(ev.deltaY)*step, behavior:_reducedMotionQ && _reducedMotionQ.matches ? 'auto' : 'smooth'});
     }, {passive:false});
     // Reveal the current selection rather than always starting at the left.
     const act = row.querySelector('.theme-opt.active');

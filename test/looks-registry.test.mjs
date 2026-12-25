@@ -339,6 +339,7 @@ describe('look motion stays composited or canvas-bound', () => {
       const decl = m[2].match(/animation\s*:\s*([^;]+)/);
       if (!decl) continue;
       const name = decl[1].trim().split(/\s+/)[0];
+      if (name === 'none') continue;   // switched off, for reduced motion
       const body = kf.get(name);
       assert.ok(body, `${m[1]} runs @keyframes ${name}, which does not exist`);
       const props = [...new Set([...body.matchAll(/(?:^|[;{]\s*)([a-z-]+)\s*:/g)].map(x => x[1]))];
