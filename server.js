@@ -289,6 +289,14 @@ const refileMap = (id, folderId) => {
   if (folderId) m.folderId = folderId; else delete m.folderId;
   Q.mapRefile.run(folderId, JSON.stringify(m), id);
 };
+// Remove maps with their history and the images only that history used. The one
+// way a map row goes, so a folder delete cannot leave its images behind (it did:
+// they stayed in version_blobs for good). Call it inside a transaction.
+const dropMaps = (ids) => {
+  const gone = ids.flatMap((id) => Q.vAll.all(id).map((v) => v.data));
+  for (const id of ids) { Q.del.run(id); Q.vDelAll.run(id); }
+  pruneBlobs(gone, '');
+};
 const deleteFolder = (id, deleteMaps) => {
   const folder = Q.fGet.get(id);
   if (!folder) return null;
@@ -296,7 +304,7 @@ const deleteFolder = (id, deleteMaps) => {
     const parent = folderParent(folder);
     const maps = Q.fMaps.all(id).map(r => r.id);
     Q.fReparent.run(parent, id);
-    if (deleteMaps) for (const mapId of maps) { Q.del.run(mapId); Q.vDelAll.run(mapId); }
+    if (deleteMaps) dropMaps(maps);
     else for (const mapId of maps) refileMap(mapId, parent);
     Q.fDel.run(id);
     return { moved: deleteMaps ? 0 : maps.length, deleted: deleteMaps ? maps.length : 0 };
@@ -447,8 +455,8 @@ const COMPRESSIBLE = new Set([
 const GZIP_MIN = 1024;   // below this, the gzip header costs more than it saves
 // `entry` is an optional file-cache row; when present its gzip is computed once
 // and reused, instead of re-running gzipSync on every request for bytes that
-// have not changed. API responses pass nothing and still compress per response,
-// which is correct - they are generated fresh each time.
+// have not changed. Only a caller that passes `req` is compressed, which today is
+// the static files: API responses go out as they are.
 const send = (res, code, body, type='application/json', req, entry) => {
   const raw = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body);
   const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
@@ -593,9 +601,6 @@ const wantsHtml = (req) => /text\/html/.test(req.headers.accept || '');
 
 // ---- server --------------------------------------------------------------
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://x');
-  const p = url.pathname;
-
   // Baseline security headers on every response.
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
@@ -622,6 +627,14 @@ const server = http.createServer(async (req, res) => {
     "form-action 'self'",
     "frame-ancestors 'none'"
   ].join('; ')));
+
+  // A request target like "//" is not a URL, and parsing it throws. Out here that
+  // was an unhandled rejection, which ends the process: one bad request from
+  // anyone who could reach the port, token or not, stopped the server.
+  let url;
+  try { url = new URL(req.url, 'http://x'); }
+  catch { return send(res, 400, { error: 'bad request' }); }
+  const p = url.pathname;
 
   try {
     // ----- access -----
@@ -752,7 +765,7 @@ const server = http.createServer(async (req, res) => {
         res.setHeader('ETag', '"' + rev + '"');
         return send(res, 200, { ok: true, id, rev });
       }
-      if (req.method === 'DELETE') { inTransaction(() => { const gone = Q.vAll.all(id).map((v) => v.data); Q.del.run(id); Q.vDelAll.run(id); pruneBlobs(gone, ''); }); res.writeHead(204); return res.end(); }
+      if (req.method === 'DELETE') { inTransaction(() => dropMaps([id])); res.writeHead(204); return res.end(); }
     }
 
     // ----- version history -----
