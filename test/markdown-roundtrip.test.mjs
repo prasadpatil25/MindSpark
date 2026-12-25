@@ -52,6 +52,22 @@ function parse(md) {
     { uid: (() => { let n = 0; return () => 'p' + (++n); })(), ...RE });
   return fns.parseMarkdownOutline(md, 'Round trip');
 }
+// The split editor parses as you type. Finding each node's children by scanning
+// every node took seconds on an outline this size; the bound is far above what
+// the indexed parse needs (tens of ms) and far below what the scan took.
+test('a 3,000-line outline parses in well under a second, branches in order', () => {
+  const lines = ['# Root'];
+  for (let i = 0; i < 3000; i++) lines.push('  '.repeat(i % 5) + '- item ' + i);
+  const t0 = performance.now();
+  const m = parse(lines.join('\n') + '\n');
+  const ms = performance.now() - t0;
+  assert.equal(Object.keys(m.nodes).length, 3001);
+  const top = Object.values(m.nodes).filter(n => n.parent === m.rootId);
+  assert.deepEqual(top.slice(0, 3).map(n => n.text), ['item 0', 'item 5', 'item 10']);
+  assert.deepEqual([top[0].side, top.at(-1).side], ['right', 'left']);
+  for (const n of Object.values(m.nodes)) if (n.parent && n.parent !== m.rootId) assert.equal(n.side, m.nodes[n.parent].side);
+  assert.ok(ms < 1000, 'took ' + Math.round(ms) + ' ms');
+});
 // The shape of a parsed map, independent of generated ids.
 function outline(m) {
   const kids = id => Object.values(m.nodes).filter(n => n.parent === id);

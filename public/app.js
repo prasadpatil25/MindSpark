@@ -2045,16 +2045,6 @@ function _reframeSmooth(cx, cy, W1, H1){
   });
   setTimeout(settle, 280);                       // safety net if transitionend doesn't fire
 }
-function _reframeDuring(ms, cx, cy){
-  const now=()=> (window.performance&&performance.now)?performance.now():Date.now();
-  const t0=now();
-  (function step(){
-    const {w:SW,h:SH}=_stageSize();
-    if(SW>1&&SH>1){ view.x=SW/2-cx*view.k; view.y=SH/2-cy*view.k; applyView(); }
-    if(now()-t0<ms) requestAnimationFrame(step);
-    else { _markStage(); saveMapView(); updateMinimap(); }
-  })();
-}
 function applyMapView(saved){
   view.k = isFinite(saved.k) ? saved.k : 1;
   if(isFinite(saved.cx) && isFinite(saved.cy)){
@@ -4162,34 +4152,6 @@ function containsMath(text){
   if(!text || text.indexOf('$')<0) return false;
   return new RegExp(MATH_DELIM_RE.source).test(text);
 }
-// Render `text` into `container`, converting $...$ / $$...$$ to MathML while
-// passing the surrounding text through the normal (sanitized) rendering path.
-function appendMathAware(container, text){
-  const re=new RegExp(MATH_DELIM_RE.source,'g');
-  let last=0, m;
-  const plain=(str)=>{
-    if(!str) return;
-    if(hasInlineMarkup(str)){
-      const span=document.createElement('span');
-      span.innerHTML=sanitizeInlineHTML(str);
-      autoLinkPlainTextNodes(span);
-      while(span.firstChild) container.appendChild(span.firstChild);
-    } else { appendTextWithLinks(container, str); }
-  };
-  while((m=re.exec(text))){
-    plain(text.slice(last, m.index));
-    const tex = m[1]!=null ? m[1] : m[2];
-    const display = m[1]!=null;
-    let mathml=null; try{ mathml=latexToMathML(tex, display); }catch(e){ mathml=null; }
-    if(mathml){
-      const tmp=document.createElement('span');
-      tmp.innerHTML = mathml;                 // HTML5 parses <math> as MathML foreign content
-      while(tmp.firstChild) container.appendChild(tmp.firstChild);
-    } else { container.appendChild(document.createTextNode(m[0])); }
-    last = m.index + m[0].length;
-  }
-  plain(text.slice(last));
-}
 
 // Render text that may contain BOTH inline formatting/markup AND $...$ math.
 // Math is extracted first into placeholder tokens (so its contents are never
@@ -4824,10 +4786,9 @@ function zebraDepth(){
   }
   return d;
 }
-function countDesc(id){let c=0;const walk=i=>childrenOf(i).forEach(k=>{c++;walk(k)});walk(id);return c;}
 // One O(n) post-order pass computing, for every node: descendant count (desc),
 // and task done/total among descendants (tdone/ttot). render() uses these instead
-// of calling countDesc()/taskProgress() per node, which were each O(subtree) and
+// of calling taskProgress() and the like per node, which is O(subtree) and
 // made a full render O(n²) - the real cost when expanding a large map.
 function computeRollups(){
   const desc=Object.create(null), tdone=Object.create(null), ttot=Object.create(null);
@@ -4867,190 +4828,6 @@ function hiddenSet(){
 /* ============================================================
    LAYOUT - tidy tree, supports balanced / right / down
    ============================================================ */
-const HGAP=70, VGAP=22, DOWN_HGAP=38, DOWN_VGAP=70;
-
-// ===== Global overlap avoidance =====
-// Nudge overlapping nodes apart with minimum displacement, moving whole
-// subtrees so branch structure stays intact. The `anchorId` subtree is held
-// fixed (the node just added / moved); everything overlapping it is pushed away.
-// Preserves manual arrangement - only acts where boxes actually collide.
-function _nbox(id){ const n=map.nodes[id]; return {x:n.x, y:n.y, w:n.w||120, h:n.h||40}; }
-function _overlap(a,b,gap){
-  return a.x < b.x+b.w+gap && a.x+a.w+gap > b.x && a.y < b.y+b.h+gap && a.y+a.h+gap > b.y;
-}
-function _subtreeSet(id){ const s=new Set([id]); const w=i=>childrenOf(i).forEach(c=>{s.add(c);w(c);}); w(id); return s; }
-function shiftSubtreeBy(id,dx,dy){ const n=map.nodes[id]; if(!n) return; n.x+=dx; n.y+=dy; childrenOf(id).forEach(c=>shiftSubtreeBy(c,dx,dy)); }
-function resolveOverlaps(anchorId){
-  if(!map) return;
-  const GAP=16;
-  const _lo = map.layout||'balanced';
-  const vertical = _lo!=='down' && _lo!=='up';
-  const hidden=hiddenSet();
-  const ids=Object.keys(map.nodes).filter(id=>!hidden.has(id));
-  if(ids.length < 2) return;
-  const anchorSet = anchorId ? _subtreeSet(anchorId) : new Set();
-  // Cache boxes per iteration to avoid recomputing _nbox for same id many times
-  let iterations=0;
-  while(iterations++ < 40){
-    let movedAny=false;
-    // Build cache for this iteration
-    const boxCache = new Map();
-    const getBox = id => {
-      if(!boxCache.has(id)) boxCache.set(id, _nbox(id));
-      return boxCache.get(id);
-    };
-    // Spatial hash: bucket by 200px cells to prune distant pairs
-    const cellSize = 260;
-    const buckets = new Map();
-    for(const id of ids){
-      const b=getBox(id);
-      const cx=Math.floor((b.x+b.w/2)/cellSize), cy=Math.floor((b.y+b.h/2)/cellSize);
-      const key=cx+','+cy;
-      if(!buckets.has(key)) buckets.set(key, []);
-      buckets.get(key).push(id);
-    }
-    const checked = new Set();
-    const checkPair = (A,B)=>{
-      const key = A<B ? A+','+B : B+','+A;
-      if(checked.has(key)) return;
-      checked.add(key);
-      if(map.nodes[A].parent===B || map.nodes[B].parent===A) return;
-      const a=getBox(A), b=getBox(B);
-      if(!_overlap(a,b,GAP)) return;
-      let mover;
-      if(anchorSet.has(A) && !anchorSet.has(B)) mover=B;
-      else if(anchorSet.has(B) && !anchorSet.has(A)) mover=A;
-      else mover = vertical ? (a.y<=b.y?B:A) : (a.x<=b.x?B:A);
-      const other = (mover===A)?B:A;
-      const mb=getBox(mover), ob=getBox(other);
-      if(vertical){
-        const dir = (mb.y >= ob.y) ? 1 : -1;
-        const push = dir>0 ? (ob.y+ob.h+GAP - mb.y) : (mb.y+mb.h+GAP - ob.y);
-        if(push>0){ shiftSubtreeBy(mover, 0, dir*push); movedAny=true; boxCache.delete(mover); }
-      } else {
-        const dir = (mb.x >= ob.x) ? 1 : -1;
-        const push = dir>0 ? (ob.x+ob.w+GAP - mb.x) : (mb.x+mb.w+GAP - ob.x);
-        if(push>0){ shiftSubtreeBy(mover, dir*push, 0); movedAny=true; boxCache.delete(mover); }
-      }
-    };
-    for(const [key, cellIds] of buckets){
-      // Check within cell and 8 neighbours
-      const [cx,cy]=key.split(',').map(Number);
-      for(let dx=-1;dx<=1;dx++) for(let dy=-1;dy<=1;dy++){
-        const nkey=(cx+dx)+','+(cy+dy);
-        const nCell=buckets.get(nkey);
-        if(!nCell) continue;
-        for(const A of cellIds) for(const B of nCell){
-          if(A>=B) continue;
-          checkPair(A,B);
-          if(movedAny && checked.size>2000) break;
-        }
-      }
-    }
-    // Fallback: if no moves but buckets pruned too aggressively, do one full scan every 5 iters
-    if(!movedAny && iterations%5===0){
-      for(let i=0;i<ids.length;i++) for(let j=i+1;j<ids.length;j++){ checkPair(ids[i],ids[j]); if(movedAny) break; }
-    }
-    if(!movedAny) break;
-  }
-}
-
-// After a node has been resized, push any siblings whose subtree-bounds now
-// overlap the resized node (or each other) just enough to restore the default
-// gap. We move whole subtrees (children follow), and only nudge - we don't do
-// a full relayout, so the user's manual arrangement is preserved.
-function resolveResizeCollisions(resizedId){
-  if(!map || !map.nodes[resizedId]) return;
-  const r = map.nodes[resizedId];
-  if(!r.parent) return;                       // root: no siblings to nudge
-  const layout = map.layout || 'balanced';
-  const vertical = (layout === 'down' || layout === 'up');       // down/up stack horizontally
-  const gap = vertical ? DOWN_HGAP : VGAP;
-
-  // Helper: bounding box of a single node
-  const box = id => {
-    const n = map.nodes[id];
-    return { x: n.x, y: n.y, w: n.w||120, h: n.h||40 };
-  };
-  // Helper: bounding box of a whole subtree (for cleaner collision avoidance -
-  // a node + its descendants behave as one block).
-  const subtreeBox = id => {
-    const ids = [id]; const collect = i => { childrenOf(i).forEach(c => { ids.push(c); collect(c); }); };
-    collect(id);
-    let minX=Infinity, minY=Infinity, maxX=-Infinity, maxY=-Infinity;
-    ids.forEach(i => {
-      const b = box(i);
-      if(b.x < minX) minX = b.x;
-      if(b.y < minY) minY = b.y;
-      if(b.x + b.w > maxX) maxX = b.x + b.w;
-      if(b.y + b.h > maxY) maxY = b.y + b.h;
-    });
-    return { x:minX, y:minY, w:maxX-minX, h:maxY-minY };
-  };
-  // Helper: shift a whole subtree
-  const shift = (id, dx, dy) => {
-    const n = map.nodes[id]; n.x += dx; n.y += dy;
-    childrenOf(id).forEach(c => shift(c, dx, dy));
-  };
-
-  // Only consider siblings on the same side of the parent - those are the
-  // ones that are stacked next to the resized node in the layout direction.
-  const siblings = childrenOf(r.parent).filter(c => c !== resizedId && map.nodes[c].side === r.side);
-  if(!siblings.length) return;
-
-  // Resized-node centre on the stacking axis (y for horizontal layouts, x for down/up)
-  const rb = box(resizedId);
-  const rCentre = vertical ? rb.x + rb.w/2 : rb.y + rb.h/2;
-  // Separate siblings into "before" (lower coord) and "after" (higher coord) on
-  // the stacking axis. Sort each so we can cascade nudges.
-  const before = [], after = [];
-  siblings.forEach(s => {
-    const sb = subtreeBox(s);
-    const sc = vertical ? sb.x + sb.w/2 : sb.y + sb.h/2;
-    (sc < rCentre ? before : after).push(s);
-  });
-  if(vertical){
-    before.sort((a,b) => subtreeBox(b).x - subtreeBox(a).x);  // closest-to-resized first
-    after.sort((a,b) => subtreeBox(a).x - subtreeBox(b).x);
-  } else {
-    before.sort((a,b) => subtreeBox(b).y - subtreeBox(a).y);
-    after.sort((a,b) => subtreeBox(a).y - subtreeBox(b).y);
-  }
-
-  // "After" pass: ensure each successive sibling sits at least `gap` past the
-  // previous block on the stacking axis. The first comparison uses the resized
-  // node's actual box; subsequent ones use the previous subtree-bounds.
-  let prevEnd = vertical ? (rb.x + rb.w) : (rb.y + rb.h);
-  after.forEach(s => {
-    const sb = subtreeBox(s);
-    const start = vertical ? sb.x : sb.y;
-    const need  = prevEnd + gap;
-    if(start < need){
-      const delta = need - start;
-      if(vertical) shift(s, delta, 0);
-      else         shift(s, 0, delta);
-    }
-    const newSB = subtreeBox(s);
-    prevEnd = vertical ? (newSB.x + newSB.w) : (newSB.y + newSB.h);
-  });
-  // "Before" pass: mirror image - push earlier siblings backwards if they
-  // would overlap with the resized node now (because it grew upward/leftward).
-  let prevStart = vertical ? rb.x : rb.y;
-  before.forEach(s => {
-    const sb = subtreeBox(s);
-    const end = vertical ? (sb.x + sb.w) : (sb.y + sb.h);
-    const need = prevStart - gap;
-    if(end > need){
-      const delta = end - need;
-      if(vertical) shift(s, -delta, 0);
-      else         shift(s, 0, -delta);
-    }
-    const newSB = subtreeBox(s);
-    prevStart = vertical ? newSB.x : newSB.y;
-  });
-
-  render();
-}
 
 // Assign root children to left/right by subtree weight for a balanced split.
 // Used when first building a map (templates) or when explicitly re-balancing;
@@ -6992,57 +6769,9 @@ function addNode(parentId,asSibling){
   autoLayout();
   select(id,true);
 }
-// Position a freshly-added node relative to its existing siblings without
-// moving any other node. Keeps insertion order (new node goes last) and
-// preserves the user's manual arrangement of the rest of the map.
-function placeNewNodeNear(id){
-  const n=map.nodes[id]; if(!n) return;
-  const parent=map.nodes[n.parent]; if(!parent) return;
-  const layout=map.layout||'balanced';
-  // Only stack against siblings on the SAME side. Root children can be split
-  // left/right, and a left-side node must be placed on the left (so its edge
-  // leaves the root's left edge) rather than next to a right-side sibling -
-  // otherwise the connector stretches all the way across the canvas.
-  const sibs=childrenOf(n.parent).filter(c=>c!==id && map.nodes[c].side===n.side);
-  const nw=n.w||120, nh=n.h||40;
-  if(layout==='down'){
-    // Horizontal stacking: new node goes to the right of the rightmost sibling
-    const childY=parent.y+(parent.h||40)+DOWN_VGAP;
-    if(sibs.length){
-      let maxRight=-Infinity, y=childY;
-      sibs.forEach(s=>{ const sn=map.nodes[s]; maxRight=Math.max(maxRight, sn.x+(sn.w||120)); y=sn.y; });
-      n.x=maxRight+DOWN_HGAP; n.y=y;
-    } else {
-      n.x=parent.x+((parent.w||120)-nw)/2; n.y=childY;
-    }
-  } else if(layout==='up'){
-    // Mirror of down: children grow upward, siblings stack horizontally
-    const childY=parent.y-nh-DOWN_VGAP;
-    if(sibs.length){
-      let maxRight=-Infinity, y=childY;
-      sibs.forEach(s=>{ const sn=map.nodes[s]; maxRight=Math.max(maxRight, sn.x+(sn.w||120)); y=sn.y; });
-      n.x=maxRight+DOWN_HGAP; n.y=y;
-    } else {
-      n.x=parent.x+((parent.w||120)-nw)/2; n.y=childY;
-    }
-  } else {
-    // Vertical stacking: new node goes below the lowest SAME-SIDE sibling
-    const dir=n.side==='left'?-1:1;
-    if(sibs.length){
-      let maxBottom=-Infinity, colX=null;
-      sibs.forEach(s=>{ const sn=map.nodes[s]; const b=sn.y+(sn.h||40); if(b>maxBottom){maxBottom=b;} colX=sn.x; });
-      n.y=maxBottom+VGAP;
-      n.x=(colX!=null)?colX:(dir>0?parent.x+(parent.w||120)+HGAP:parent.x-nw-HGAP);
-    } else {
-      // First node on this side - sit it beside the parent on the matching side
-      n.x=dir>0?parent.x+(parent.w||120)+HGAP:parent.x-nw-HGAP;
-      n.y=parent.y+((parent.h||40)-nh)/2;
-    }
-  }
-}
 function deleteNode(id){
   if(READONLY || id===map.rootId) return;
-  const rm=[id]; const walk=i=>childrenOf(i).forEach(c=>{rm.push(c);walk(c)}); walk(id);
+  const rm=[id]; const walk=i=>childrenOf(i).forEach(c=>{rm.push(c);walk(c)}); withChildIndex(()=>walk(id));
   const parent=map.nodes[id].parent;
   rm.forEach(r=>delete map.nodes[r]);
   pruneLinks(rm);
@@ -7216,20 +6945,15 @@ function showBulkColorPicker(anchorBtn, kind){
     if(!pk.contains(e.target)){ pk.remove(); document.removeEventListener('click', cl); }
   }), 0);
 }
-function bulkColor(color){
-  multiSel.forEach(id=>{ if(map.nodes[id] && id!==map.rootId) map.nodes[id].color = color; });
-  pushHistory(); render(); updateMultiSelUI();
-  toast(`Recolored ${multiSel.size} nodes`);
-}
 function bulkDelete(){
   const targets = [...multiSel].filter(id => id !== map.rootId);
   if(!targets.length){ toast('Can’t delete the root'); return; }
   const removed = new Set();
-  targets.forEach(id=>{
+  withChildIndex(()=>targets.forEach(id=>{
     if(!map.nodes[id]) return;
     const rm=[id]; const walk=i=>childrenOf(i).forEach(c=>{rm.push(c);walk(c)}); walk(id);
     rm.forEach(r=>{ delete map.nodes[r]; removed.add(r); });
-  });
+  }));
   if(sel && removed.has(sel)) sel = map.rootId;
   pruneLinks(removed);
   clearMultiSelect();
@@ -7468,6 +7192,9 @@ function showLayoutImportForm(){
         <button class="vf-go primary">Import</button>
       </div>
   `);
+  // The theme panel reopens on Import and Remove; this click reaching the document
+  // would close it again as a click outside it (the theme form does the same).
+  m.addEventListener('click',e=>e.stopPropagation());
   const ta=m.querySelector('.vf-json'), err=m.querySelector('.vf-err');
   ta.focus();
   const close=()=>m.remove();
@@ -8818,43 +8545,6 @@ function reparent(childId, newParentId){
   toast('Re-parented to "'+(map.nodes[newParentId].text||'…')+'"');
   return true;
 }
-// Reposition an existing subtree to sit cleanly as a child of `parentId`,
-// shifting the whole subtree rigidly (preserves its internal arrangement).
-function placeReparentedSubtree(childId, parentId){
-  const child=map.nodes[childId], parent=map.nodes[parentId];
-  if(!child||!parent) return;
-  const layout=map.layout||'balanced';
-  const sibs=childrenOf(parentId).filter(c=>c!==childId && map.nodes[c].side===child.side);
-  const cw=child.w||120, ch=child.h||40;
-  let tx, ty;
-  if(layout==='down'){
-    const childY=parent.y+(parent.h||40)+DOWN_VGAP;
-    if(sibs.length){
-      let maxRight=-Infinity, y=childY;
-      sibs.forEach(s=>{ const sn=map.nodes[s]; maxRight=Math.max(maxRight,sn.x+(sn.w||120)); y=sn.y; });
-      tx=maxRight+DOWN_HGAP; ty=y;
-    } else { tx=parent.x+((parent.w||120)-cw)/2; ty=childY; }
-  } else if(layout==='up'){
-    const childY=parent.y-ch-DOWN_VGAP;
-    if(sibs.length){
-      let maxRight=-Infinity, y=childY;
-      sibs.forEach(s=>{ const sn=map.nodes[s]; maxRight=Math.max(maxRight,sn.x+(sn.w||120)); y=sn.y; });
-      tx=maxRight+DOWN_HGAP; ty=y;
-    } else { tx=parent.x+((parent.w||120)-cw)/2; ty=childY; }
-  } else {
-    const dir=child.side==='left'?-1:1;
-    if(sibs.length){
-      let maxBottom=-Infinity, colX=null;
-      sibs.forEach(s=>{ const sn=map.nodes[s]; const b=sn.y+(sn.h||40); if(b>maxBottom)maxBottom=b; colX=sn.x; });
-      ty=maxBottom+VGAP;
-      tx=(colX!=null)?colX:(dir>0?parent.x+(parent.w||120)+HGAP:parent.x-cw-HGAP);
-    } else {
-      tx=dir>0?parent.x+(parent.w||120)+HGAP:parent.x-cw-HGAP;
-      ty=parent.y+((parent.h||40)-ch)/2;
-    }
-  }
-  shiftSubtreeBy(childId, tx-child.x, ty-child.y);
-}
 
 stage.addEventListener('mousedown',e=>{
   // Don't intercept clicks on the chrome / overlay UI.
@@ -9002,7 +8692,6 @@ window.addEventListener('mouseup',()=>{
    Two fingers: pinch to zoom.
    ============================================================ */
 let pinch=null;  // {d0, k0, cx, cy} while pinch-zooming
-function tPt(t){ return {clientX:t.clientX, clientY:t.clientY}; }
 
 stage.addEventListener('touchstart', e=>{
   if(!e.touches) return;
@@ -9865,7 +9554,7 @@ function armRowPop(pop, trigger){
 // Shared: position a fixed .row-pop portal below its trigger button,
 // right-aligned to the owning row, flipped above when out of room, clamped
 // to the viewport with an 8px margin (all divided by UI zoom). Used by
-// openRowMenu / openSharedRowMenu / openSharedByMeRowMenu.
+// openRowMenu / openSharedRowMenu.
 function positionRowPop(pop, btn){
   const rb = btn.getBoundingClientRect();
   const pr = pop.getBoundingClientRect();
@@ -10784,7 +10473,8 @@ async function duplicateMap(id){
   copy.title = (src.title||'Untitled') + ' (copy)';
   copy.titleAuto = false;
   copy.updated = Date.now();
-  await Store.save(copy);
+  try{ await Store.save(copy); }
+  catch(e){ console.warn('could not save the duplicate:', e && e.message); toast('Could not duplicate the map: '+((e && e.message) || e)); return; }
   await loadMap(copy.id);
   refreshList();
   toast('Map duplicated');
@@ -11359,9 +11049,16 @@ function showDiffPanel(d){
   document.body.appendChild(panel);
   panel.querySelector('.diff-x').onclick=()=>panel.remove();
 }
+// The map a history panel was opened for may have been left while a version was
+// being fetched; putting that version on screen would take the new map's place.
+function historyMapIsOpen(mapId){
+  const cur=(_historyPreview && _historyPreview.original) || map;
+  return !!cur && cur.id===mapId;
+}
 async function previewVersion(mapId, ref, row){
   const data=await Store.version(mapId, ref);
   if(!data){ toast('Could not load that version'); return; }
+  if(!historyMapIsOpen(mapId)) return;
   // The banner says "read-only", and now it is: an edit on the preview (a drag, a
   // collapse) used to autosave the OLD version over the map. READONLY blocks the
   // edits, scheduleSave() refuses the preview object, and endHistoryPreview()
@@ -11391,7 +11088,8 @@ function cancelHistoryPreview(){ endHistoryPreview(true); }
 // Leave a history preview. `restore` puts back the map that was open; a switch to
 // another map passes false, since that map is already on its way in.
 function endHistoryPreview(restore){
-  document.querySelectorAll('.hist-banner').forEach(b=>b.remove());
+  // On a switch the panel goes too: its rows are versions of the map being left.
+  document.querySelectorAll(restore ? '.hist-banner' : '.hist-banner,.hist-panel').forEach(b=>b.remove());
   const hp=_historyPreview; if(!hp) return;
   _historyPreview=null;
   READONLY=hp.readonly;
@@ -11401,20 +11099,24 @@ function endHistoryPreview(restore){
 async function restoreVersion(mapId, ref){
   const data=await Store.version(mapId, ref);
   if(!data){ toast('Could not load that version'); return; }
+  if(!historyMapIsOpen(mapId)){ toast('Another map is open now - nothing was restored'); return; }
   const cur=(_historyPreview && _historyPreview.original) || map;   // the map as it is now, never the preview
   endHistoryPreview(false);          // editing (and saving) are allowed again
   const restored=normalizeLoadedMap(data);
   restored.id=mapId;                 // keep identity
   restored.updated=Date.now();
-  // A restore brings back content, not the map's place in the world: its pin and
-  // the room it is published to stay as they are now.
-  if(cur && cur.id===mapId){ for(const k of ['pinned','_shareRoom','_editToken']) if(cur[k]!=null) restored[k]=cur[k]; }
+  // A restore brings back content, not the map's place in the world: its pin, its
+  // folder and the room it is published to stay as they are now.
+  for(const k of ['pinned','folderId','_shareRoom','_editToken']) if(cur[k]!=null) restored[k]=cur[k];
   map=restored;
+  // The map's tab holds it too. Left with the old object, going to another tab and
+  // back put the content from before the restore on screen, and the next edit saved it.
+  _tabs.forEach(t=>{ if(t.key===mapId){ t.map=restored; t.title=restored.title; } });
+  renderTabs();
   $('#mapTitle').value=map.title;
   history=[]; hpos=-1; pushHistory();   // restored state becomes a fresh undo baseline
   render(); fit();
   flushPendingSave();                // write it now, through the one save runner (errors are reported there)
-  document.querySelectorAll('.hist-banner,.hist-panel').forEach(p=>p.remove());
   refreshList();
   toast('Version restored');
 }
@@ -12188,7 +11890,7 @@ function startPresentation(){
   // Depth-first order from the root → walks branch by branch.
   const order=[];
   const walk=id=>{ order.push(id); childrenOf(id).forEach(walk); };
-  walk(map.rootId);
+  withChildIndex(()=>walk(map.rootId));
   _pres={ order, idx:0, collapsed:wasCollapsed };
   document.body.classList.add('presenting');
   autoLayout();
@@ -12921,7 +12623,6 @@ function parseMarkdownOutline(text, filename){
   };
   const IMG_LINE = /^!\[([^\]]*)\]\(([^)]+)\)$/;   // [1]=alt [2]=src
   const attachCur = fn => { const c=stack[stack.length-1]; if(c && nodes[c.id]) fn(nodes[c.id]); };
-  const attachNotes = html => attachCur(n=>{ n.notes = (n.notes ? n.notes + '\n' : '') + html; });
   const escHtml = t => t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
   const splitRow = r => { let x=r.trim(); if(x[0]==='|') x=x.slice(1); if(x[x.length-1]==='|') x=x.slice(0,-1); return x.split('|').map(c=>c.trim()); };
   const isTableSep = x => /-/.test(x) && /^[\s|:-]+$/.test(x) && x.includes('|');
@@ -13059,13 +12760,18 @@ function parseMarkdownOutline(text, filename){
   }
   // Balanced left/right split (each branch kept consistent) so the imported map isn't
   // lopsided - the parser can't call the DOM-bound balanceRootSides().
-  const kids = Object.values(nodes).filter(n => n.parent === finalRoot);
+  // The tree is final from here on, so its children are indexed once, in document
+  // order. A scan per node was O(n²), and the split editor parses as you type: a
+  // 3,000-line outline took seconds.
+  const kidsBy = Object.create(null);
+  for(const n of Object.values(nodes)) if(n.parent != null) (kidsBy[n.parent] || (kidsBy[n.parent] = [])).push(n);
+  const kidsOrd = pid => kidsBy[pid] || [];
+  const kids = kidsOrd(finalRoot);
   const half = Math.ceil(kids.length / 2);
-  const setBranch = (id, side) => { nodes[id].side = side; Object.values(nodes).filter(c => c.parent === id).forEach(c => setBranch(c.id, side)); };
+  const setBranch = (id, side) => { nodes[id].side = side; kidsOrd(id).forEach(c => setBranch(c.id, side)); };
   kids.forEach((k, i) => setBranch(k.id, i < half ? 'right' : 'left'));
   nodes[finalRoot].side = 'root';
   if(_meta && _meta.nodes){
-    const kidsOrd = pid => Object.values(nodes).filter(n=>n.parent===pid);   // document order (matches export)
     // Meta is written by position ('0.7' = the root's eighth child) because the
     // parser hands out fresh ids. Positions drift the moment a line is added or
     // removed above: one sibling inserted over a citation moved its ref and DOI
@@ -13605,7 +13311,6 @@ function buildMarkdown(startId, opts){
   const root = startId || map.rootId;
   const lines=[];
   const nmeta={}, lm={};
-  const baseDepth = 0;
   const notesText = n => (n.notes||'').replace(/<[^>]+>/g,'').replace(/&nbsp;/g,' ').trim();
   // rich: code fences / tables round-trip; other notes -> blockquotes. All of them
   // take the note's indent. Code and tables used to be written flush left, which
@@ -14663,7 +14368,6 @@ async function exportPNG(opts){
   if(!noBg){ ctx.fillStyle=stageBg; ctx.fillRect(0,0,W,H); }
   // stage background-image per look - replicate CSS gradients/patterns
   const lineColor = css('--line') || themeLine;
-  const paperColor = stageBg;
   const canvasDot = css('--canvas-dot');
   const tealColor = css('--teal') || '#2f6f6a';
   const accentColor = accent;
@@ -15475,7 +15179,6 @@ async function exportPNG(opts){
       }
       ctx.fillStyle=_col;
       // Use same font handling as live formula (tabular nums, but canvas can't easily set that)
-      const _f = (_isTaskDone||!!n.strike ? 'line-through ' : '') + (n.underline?'underline ':'') + ((!!n.bold||isRoot||_orgMain)?'bold ':'500 ') + (n.italic||!!n.ref?'italic ':'') + fontPx+'px '+fontFamily;
       // Simple center/align draw for formula result (single line)
       ctx.font=((!!n.bold||isRoot||_orgMain)?'bold ':'500 ') + (n.italic||!!n.ref?'italic ':'') + fontPx+'px '+fontFamily;
       ctx.textAlign = mapStyle==='terminal' ? 'left' : (n.align==='left' ? 'left' : n.align==='right' ? 'right' : 'center');
@@ -15846,7 +15549,6 @@ function inkOn(hex){
   return (1.05/(L+0.05)) >= ((L+0.05)/0.05) ? '#ffffff' : '#000000';
 }
 function roundRect(ctx,x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
-function wrapText(ctx,text,x,y,maxW,lh){const words=text.split(/\s+/);let line='',lines=[];words.forEach(w=>{const t=line?line+' '+w:w;if(ctx.measureText(t).width>maxW&&line){lines.push(line);line=w;}else line=t;});if(line)lines.push(line);const startY=y-(lines.length-1)*lh/2;lines.forEach((l,i)=>ctx.fillText(l,x,startY+i*lh));}
 function download(blob,name){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);}
 
 /* ---------- toast ---------- */
@@ -18552,7 +18254,6 @@ function applyUiLayout(id){
   if (!zen) document.getElementById('zenPin')?.remove();
   document.body.classList.remove('side-open');    // the dock slide-over is always closed on a switch
   const _minMenu=document.getElementById('minimalMenu'); if(_minMenu) _minMenu.hidden=true;   // ditto the launcher menu
-  if(document.body.classList.contains('ui-deck')) exitDeck();   // presentation is transient
   // Only the split editor keeps the markdown pane on; every other layout
   // starts with it closed and the toggle reset.
   document.body.classList.remove('md-mode','md-ready');
@@ -18841,8 +18542,6 @@ function minimalSubPlacement(rect, subW, subH, vw, vh, menuLeft, menuRight){
     // Measure natural size without the CSS max-height cap (min(70vh,420px))
     // otherwise a tall Templates list would be capped at 420 and we'd think it
     // fits when it actually needs viewport-aware scrolling.
-    const prevMaxH = sub.style.maxHeight;
-    const prevOver = sub.style.overflowY;
     sub.style.maxHeight='none'; sub.style.overflowY='';
     sub.style.visibility='hidden'; sub.hidden=false;
     const w=sub.offsetWidth, h=sub.offsetHeight;
@@ -19501,6 +19200,9 @@ $('#themeBtn').onclick=(e)=>{
           <button class="theme-opt${l.id===curLayout?' active':''}" data-cat="layout" data-id="${l.id}" title="${l.desc}">
             ${buildLayoutThumb(l.id)}<span class="theme-name">${l.name}</span>
           </button>`).join('')}
+          <button class="theme-opt layout-import" data-cat="addlayout" title="Import a layout from the layouts/ folder">
+            <span class="li-tile">+</span><span class="theme-name">Import</span>
+          </button>
       </div>
     </div>
     <div class="tp-section">
@@ -19576,10 +19278,11 @@ $('#themeBtn').onclick=(e)=>{
       ev.stopPropagation();
       const cat=opt.dataset.cat, id=opt.dataset.id;
       if(cat==='theme') applyTheme(id);
-      else if(cat==='addtheme'){ closeThemePanel(); showThemeImportForm(); }
+      else if(cat==='addtheme'){ closeThemePanel(); showThemeImportForm(); return; }   // the panel is gone: nothing below applies
       else if(cat==='look') applyLook(id);
       else if(cat==='style') applyMapStyle(id);
       else if(cat==='layout') applyMapLayout(id);
+      else if(cat==='addlayout'){ closeThemePanel(); showLayoutImportForm(); return; }
       else if(cat==='ui'){
         applyUiLayout(id);
         const repositionUi=()=>{
@@ -19816,104 +19519,6 @@ function toggleFocusMode(){
   requestAnimationFrame(()=>requestAnimationFrame(()=>animateViewTo(computeRecenterView(), 220)));
 }
 $('#focusBtn')?.addEventListener('click', toggleFocusMode);
-
-// ===== Presentation - canvas-only walkthrough of the map =====
-// Walks the map breadth-first (root, its children, then each level below) and
-// steps the viewport from node to node. Chrome is hidden by body.ui-deck; the
-// current node gets an accent ring, the rest of the map dims. ←/→ move, Esc
-// leaves; clicking the canvas also advances. Works from every app layout.
-let _deck=null;   // { list:[nodeIds], idx }
-function deckBuildList(){
-  const list=[], hidden=hiddenSet();
-  const walk=(ids)=>{
-    const next=[];
-    for(const id of ids){
-      if(hidden.has(id)) continue;
-      list.push(id);
-      next.push(...childrenOf(id));
-    }
-    if(next.length) walk(next);
-  };
-  if(map) walk([map.rootId]);
-  return list;
-}
-function enterDeck(){
-  if(!map || _deck) return;
-  const list=withChildIndex(deckBuildList);
-  if(!list.length) return;
-  _deck={list, idx:0};
-  document.body.classList.add('ui-deck');
-  const bar=document.createElement('div');
-  bar.id='deckBar';
-  bar.innerHTML=`<span class="deck-title"></span>
-    <span class="deck-pos"></span>
-    <span class="deck-nav">
-      <button type="button" id="deckPrev" title="Previous (←)">◀</button>
-      <button type="button" id="deckNext" title="Next (→)">▶</button>
-      <button type="button" id="deckExit" title="Exit (Esc)">✕</button>
-    </span>`;
-  bar.querySelector('#deckPrev').onclick=()=>deckStep(-1);
-  bar.querySelector('#deckNext').onclick=()=>deckStep(1);
-  bar.querySelector('#deckExit').onclick=exitDeck;
-  document.body.appendChild(bar);
-  deckGo(0);
-  toast('Presentation - ← → to move, Esc to exit');
-}
-function exitDeck(){
-  if(!_deck) return;
-  _deck=null;
-  // Capture the map point sitting under the stage centre BEFORE the chrome
-  // comes back. body.ui-deck hides the bars with display:none, so leaving the
-  // deck hands back a stage that is narrower by the sidebar and shorter by the
-  // top and status bars; with no compensation the node being presented jumped
-  // out of the centre by exactly half of that (121px at 1080p in the modern
-  // shell). The bars have no width transition, so the new size is readable at
-  // once - same reframe the sidebar toggle uses.
-  const {w:SW,h:SH}=_stageSize();
-  const cx=(SW/2-view.x)/view.k, cy=(SH/2-view.y)/view.k;
-  document.body.classList.remove('ui-deck');
-  document.getElementById('deckBar')?.remove();
-  document.querySelectorAll('.node.deck-current').forEach(n=>n.classList.remove('deck-current'));
-  if(map && isFinite(cx) && isFinite(cy)){
-    const {w:W1,h:H1}=_stageSize();
-    if(W1>1 && H1>1) _reframeSmooth(cx, cy, W1, H1);
-  }
-}
-function deckStep(d){ if(_deck) deckGo(_deck.idx + d); }
-function deckGo(i){
-  if(!_deck) return;
-  const n=_deck.list.length;
-  i=((i%n)+n)%n;
-  _deck.idx=i;
-  const id=_deck.list[i], node=map.nodes[id];
-  if(!node) return;
-  document.querySelectorAll('.node.deck-current').forEach(x=>x.classList.remove('deck-current'));
-  document.querySelector(`.node[data-id="${id}"]`)?.classList.add('deck-current');
-  const {w:SW,h:SH}=_stageSize();
-  animateViewTo({x: SW/2-(node.x+(node.w||120)/2)*view.k,
-                 y: SH/2-(node.y+(node.h||40)/2)*view.k,
-                 k: view.k}, 260);
-  const bar=document.getElementById('deckBar');
-  if(bar){
-    bar.querySelector('.deck-title').textContent=nodeTextPlain(node.text||'')||'(untitled)';
-    bar.querySelector('.deck-pos').textContent=(i+1)+' / '+n;
-  }
-}
-// Deck keys are captured (phase 1) so the map's own arrow/Esc handlers don't
-// also fire while presenting.
-document.addEventListener('keydown',e=>{
-  // ime-exempt: deck mode has no text entry at all.
-  if(!document.body.classList.contains('ui-deck')) return;
-  if(e.key==='ArrowRight'){ e.preventDefault(); e.stopPropagation(); deckStep(1); }
-  else if(e.key==='ArrowLeft'){ e.preventDefault(); e.stopPropagation(); deckStep(-1); }
-  else if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); exitDeck(); }
-}, true);
-// Clicking anywhere on the canvas advances to the next node.
-$('#stage')?.addEventListener('click',e=>{
-  if(!document.body.classList.contains('ui-deck')) return;
-  if(e.target.closest('#deckBar')) return;
-  deckStep(1);
-});
 
 // Zen layout's pinned toolbar, persisted per browser. The pin button exists
 // only while the zen layout is active; the body class and the stored value
@@ -21300,9 +20905,20 @@ function showSharedBanner(){
   _setBannerHeightVar(b);
   b.addEventListener('mousedown',e=>e.stopPropagation());
   $('#sbCopy').onclick=()=>{
-    try{ sessionStorage.setItem('mindspark:pendingImport', JSON.stringify(_shareePayload(map))); }catch(e){}
+    if(!stashForCopy(map)) return;
     location.href = location.origin + location.pathname;
   };
+}
+// Hand a map to consumePendingImport() across the reload that follows. False when
+// the browser refuses it (sessionStorage holds about 5 MB, a few photos): the
+// caller then stays where it is. It used to reload anyway, with nothing to copy.
+function stashForCopy(m){
+  try{ sessionStorage.setItem('mindspark:pendingImport', JSON.stringify(_shareePayload(m))); return true; }
+  catch(e){
+    console.warn('could not hand the map over to be copied:', e && e.message);
+    toast('This map is too large for the browser to copy this way - its images may need to be smaller.');
+    return false;
+  }
 }
 async function consumePendingImport(){
   let raw; try{ raw=sessionStorage.getItem('mindspark:pendingImport'); }catch(e){ return false; }
@@ -21603,8 +21219,7 @@ const Collab = (function(){
   // stash the current map, leave the room, reload - consumePendingImport() (which
   // runs after sign-in) creates and saves the editable copy.
   function saveCopy(){
-    if(!map){ return; }
-    try{ sessionStorage.setItem('mindspark:pendingImport', JSON.stringify(_shareePayload(map))); }catch(e){}
+    if(!map || !stashForCopy(map)) return;
     stop(false);
     toast('Opening your copy…');
     location.href = location.origin + location.pathname;
@@ -21701,7 +21316,6 @@ function rememberSharedMap(entry){
   _saveSharedStore(a);
 }
 function forgetSharedMap(id){ _saveSharedStore(_sharedStore().filter(x=>x.id!==id)); refreshList(); toast('Removed from list'); }
-function openSharedFromLibrary(sm){ openSharedInPlace(sm.id, sm.token); }
 // ---- "Shared by me" library: maps you've published; opening one connects to the LIVE
 // shared copy (polling + merge) so you actually see collaborators' edits. ----
 function _sharedByMeStore(){ try{ return JSON.parse(localStorage.getItem('mindspark:sharedByMe')||'[]'); }catch(e){ return []; } }
@@ -21716,26 +21330,6 @@ function rememberSharedByMe(entry){
   if(typeof refreshList==='function') refreshList();
 }
 function forgetSharedByMe(room){ _saveSharedByMeStore(_sharedByMeStore().filter(x=>x.room!==room)); refreshList(); toast('Removed from Shared by me'); }
-function openSharedByMeRowMenu(btn, sm){
-  if(_rowPop && _rowPop._for==='sbm:'+sm.room){ closeRowMenu(); return; }
-  if(typeof closeAllMenus==='function') closeAllMenus();
-  closeRowMenu();
-  const pop=document.createElement('div'); pop.className='row-pop'; pop._for='sbm:'+sm.room;
-  pop.innerHTML='<button data-a="open"><span class="rp-ic">\u2197</span>Open live copy</button>'+
-    '<button data-a="copyedit"><span class="rp-ic">\u270F\uFE0F</span>Copy edit link</button>'+
-    (accessControlAvailable()?'<button data-a="access"><span class="rp-ic">\uD83D\uDD10</span>Manage access</button>':'')+
-    '<button data-a="forget" class="danger"><span class="rp-ic">\u2715</span>Remove from list</button>';
-  pop.style.visibility='hidden'; pop.style.left='-9999px'; pop.style.top='-9999px';
-  document.body.appendChild(pop);
-  positionRowPop(pop, btn);
-  const editLink=location.origin+location.pathname+'#shared='+sm.room+':'+sm.token;
-  pop.querySelector('[data-a="open"]').onclick=ev=>{ ev.stopPropagation(); closeRowMenu(); openSharedInPlace(sm.room, sm.token); };
-  pop.querySelector('[data-a="copyedit"]').onclick=async ev=>{ ev.stopPropagation(); closeRowMenu(); try{ await navigator.clipboard.writeText(editLink); toast('Edit link copied'); }catch(e){} };
-  const sbmAc=pop.querySelector('[data-a="access"]');
-  if(sbmAc) sbmAc.onclick=ev=>{ ev.stopPropagation(); closeRowMenu(); openAccessPanel(sm.room); };
-  pop.querySelector('[data-a="forget"]').onclick=ev=>{ ev.stopPropagation(); closeRowMenu(); forgetSharedByMe(sm.room); };
-  armRowPop(pop, btn);
-}
 function openSharedRowMenu(btn, sm){
   const key='sh:'+(sm.room||sm.id);
   if(_rowPop && _rowPop._for===key){ closeRowMenu(); return; }
@@ -21775,25 +21369,26 @@ async function publishSharedMap(){
     + 'to named collaborators - that needs a '+forgeName()+' sign-in.\n\n'
     + 'The link stays editable until you remove the map from "Shared by me".')) return;
   if(!map._editToken) map._editToken = 'e'+Math.random().toString(36).slice(2,10)+Math.random().toString(36).slice(2,6);
-  let room = map._shareRoom || map.id;
-  const body = JSON.stringify(_shareePayload(map));
+  const target = map;    // opening another map during the upload must not give that map this room and token
+  let room = target._shareRoom || target.id;
+  const body = JSON.stringify(_shareePayload(target));
   try{
     let r=await _collabFetch(sharedApiUrl(room), { method:'PUT', headers:{'Content-Type':'application/json','X-Edit-Token':map._editToken}, body });
     if(r.status===403){
       // Base room was claimed under a different (older) token and is locked. Move to a
       // fresh room id so the owner always gets a working edit link.
-      room = map.id+'~'+Math.random().toString(36).slice(2,7); map._shareRoom = room;
+      room = target.id+'~'+Math.random().toString(36).slice(2,7); target._shareRoom = room;
       r=await _collabFetch(sharedApiUrl(room), { method:'PUT', headers:{'Content-Type':'application/json','X-Edit-Token':map._editToken}, body });
     }
     if(!r.ok) throw new Error('HTTP '+r.status);
-    const editLink=location.origin+location.pathname+'#shared='+room+':'+map._editToken;
+    const editLink=location.origin+location.pathname+'#shared='+room+':'+target._editToken;
     try{ await navigator.clipboard.writeText(editLink); }catch(e){ console.warn('clipboard write failed:', e.message); toast('Could not copy the edit link'); }
-    map._shareRoom = room;
+    target._shareRoom = room;
     // New editable shares require collaborators to sign in (legacy links stay anonymous
     // until re-shared). Owner-only route: without an identity it 401s, so don't pretend.
     if(named){ try{ await accessApi(room, 'link', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ access:'edit-auth' }) }); }catch(e){} }
-    rememberSharedByMe({ id: map.id, room, token: map._editToken, title: map.title, color: map.color });
-    if(typeof scheduleSave==='function' && !map._cloudEdit) scheduleSave();   // persist the token in the owner repo so re-publishing reuses it
+    rememberSharedByMe({ id: target.id, room, token: target._editToken, title: target.title, color: target.color });
+    if(!target._cloudEdit){ if(map===target) scheduleSave(); else _runSave(target); }   // persist the token in the owner repo so re-publishing reuses it
     toast(named ? 'Edit link copied - collaborators sign in with '+forgeName()+' to open it.'
                 : 'Edit link copied - anyone with this link can edit.');
   }catch(e){ toast('Could not publish: '+(e.message||e)); }
@@ -21930,7 +21525,6 @@ function cloudDiff(base, cur){
 // Adopt the server's merged map (your edits + others') so editors converge.
 function adoptCloudMerged(merged){
   if(!merged || typeof merged!=='object') return;
-  const selId = sel && sel.id;
   map.nodes = merged.nodes||{};
   map.links = merged.links||[];
   if(merged.title!=null) map.title=merged.title;
@@ -21943,7 +21537,7 @@ function adoptCloudMerged(merged){
   sanitizeMapData(map);                  // the room's copy is as untrusted as a share link
   if('style' in merged) map.style=merged.style;
   if(merged.vars) map.vars=merged.vars;
-  sel = (selId && map.nodes[selId]) ? map.nodes[selId] : null;
+  if(sel && !map.nodes[sel]) sel=null;   // an id, and kept while its node is: this used to deselect on every save
   if($('#mapTitle')) $('#mapTitle').value=map.title;
   render();
 }
@@ -21955,27 +21549,30 @@ let _cloudSaveTimer=0, _cloudPollTimer=0, _cloudPollSig='';
 // longer matches - a 403), re-publish the CURRENT content to a fresh room id and
 // rebind the live session. The old link is already dead, so a new one is the only fix.
 async function _recoverCloudSave(ce){
-  if(map._healing) return false; map._healing=true;
+  const target=map;      // the user may open another map while this waits: everything below is about this one
+  if(target._healing) return false; target._healing=true;
   try{
     const baseId=String(ce.id||'').split('~')[0];
     let owned=null; try{ owned=await Store.get(baseId); }catch(e){}
-    if(!owned) return false;                     // not the owner -> can't reset someone else's room
+    if(!owned || map!==target) return false;     // not the owner -> can't reset someone else's room
+    const sent=_cloneObj(_shareePayload(target));
     const room=baseId+'~'+Math.random().toString(36).slice(2,7);
     const token=owned._editToken || ce.token || ('e'+Math.random().toString(36).slice(2,10));
     const url=sharedApiUrl(room); if(!url) return false;
-    const r=await _collabFetch(url,{method:'PUT',headers:{'Content-Type':'application/json','X-Edit-Token':token},body:JSON.stringify(_shareePayload(map))});
+    const r=await _collabFetch(url,{method:'PUT',headers:{'Content-Type':'application/json','X-Edit-Token':token},body:JSON.stringify(sent)});
     if(!r.ok) return false;
-    map._cloudEdit={id:room,token}; map._cloudView=room;
-    map._cloudBase=_cloneObj(_shareePayload(map));
-    rememberSharedMap({id:room,token,title:map.title,color:map.color});
+    target._cloudEdit={id:room,token}; target._cloudView=room;
+    target._cloudBase=sent;
+    rememberSharedMap({id:room,token,title:target.title,color:target.color});
     try{ _saveSharedStore(_sharedStore().filter(x=>x.id!==baseId)); }catch(e){}   // drop the dead base-room entry
+    if(map!==target) return true;                // left meanwhile: the edit is saved, and the page is another map's now
     const link=location.origin+location.pathname+'#shared='+room+':'+token;
     try{ window.history.replaceState(null,'',link); }catch(e){}
     try{ await navigator.clipboard.writeText(link); }catch(e){ console.warn('clipboard write failed:', e.message); toast('Could not copy the link'); }
-    _cloudPollSig=JSON.stringify(_shareePayload(map)); _cloudPollRev=null; stopCloudPoll(); startCloudPoll(room);
+    _cloudPollSig=JSON.stringify(sent); _cloudPollRev=null; stopCloudPoll(); startCloudPoll(room);
     toast('Old share link was out of sync - created a fresh editable link (copied). Re-share it with collaborators.');
     return true;
-  } finally { map._healing=false; }
+  } finally { target._healing=false; }
 }
 // The shared map whose last edit has not reached the room because a save of it
 // failed. It holds the page like any unsaved edit (hasUnsavedWork), and a network
@@ -22004,20 +21601,50 @@ async function _doCloudSave(ce, retried){
   const cur=_shareePayload(map);
   const ops=cloudDiff(map._cloudBase||cur, cur);
   if(!ops.length){ _cloudSaveSettled(); $('#savePill').classList.remove('saving'); $('#saveText').textContent='Saved'; return; }
+  // A copy, because the payload shares its nodes with the live map: what the user
+  // does while the request is out has to show up as a difference from this.
+  const sent=_cloneObj(cur);
   try{
     const r=await _collabFetch(url, { method:'PATCH', headers:{'Content-Type':'application/json','X-Edit-Token':ce.token}, body:JSON.stringify({ops}) });
     if(!r.ok) throw new Error('HTTP '+r.status);
-    const res=await r.json().catch(()=>null);
-    if(res && res.map) adoptCloudMerged(res.map);
-    map._cloudBase=_cloneObj(_shareePayload(map));   // base = what's now on the server
-    _cloudPollSig = JSON.stringify(res && res.map ? res.map : _shareePayload(map));
-    if(res && res.map) _noteCloudRev(r); else _cloudPollRev=null;   // what we hold is that revision
+    const res=await r.json().catch(()=>null), merged=res && res.map;
+    // Another map was opened meanwhile. The edit reached the room; its merged map
+    // must not be adopted into the map on screen now, which is what used to happen:
+    // the user's own map was overwritten, and its next save made that permanent.
+    if(map!==target){ target._cloudBase=sent; if(_cloudUnsaved===target) _cloudSaveSettled(); return; }
+    const since=cloudDiff(sent, _shareePayload(map)), selWas=sel;
+    if(merged) adoptCloudMerged(merged);
+    map._cloudBase=merged ? _cloneObj(_shareePayload(map)) : sent;   // base = what's now on the server
+    _cloudPollSig = JSON.stringify(merged || sent);
+    if(merged) _noteCloudRev(r); else _cloudPollRev=null;   // what we hold is that revision
     nudgeCloudPoll();
     _cloudSaveSettled();
+    if(since.length){
+      // Edits made while the request was out go back on top of the merged map and
+      // out with the next save. Adopting alone dropped them, under a "Saved" pill.
+      if(merged){
+        applyCollabOps(map, since);
+        if(selWas && map.nodes[selWas]) sel=selWas;
+        const t=$('#mapTitle'); if(t && t.value!==map.title) t.value=map.title;
+        render();
+      }
+      scheduleCloudSave();
+      return;
+    }
     $('#savePill').classList.remove('saving'); $('#saveText').textContent='Saved';
   }catch(e){
+    // Left for another map: nothing here can retry it, so say it did not make it,
+    // as flushCloudSave() does, and leave the new map's save pill alone.
+    const left=()=>{
+      console.warn('shared map: the last edit was not saved:', e && e.message);
+      if(_cloudUnsaved===target) _cloudSaveSettled();
+      toast('Your last change to the shared map was not saved ('+((e && e.message) || e)+').');
+    };
+    if(map!==target) return left();
     if(!retried && /\b403\b/.test(String(e.message))){
-      if(await _recoverCloudSave(ce)) return _doCloudSave(map._cloudEdit, true);
+      const healed=await _recoverCloudSave(ce);
+      if(map!==target){ if(!healed) left(); return; }
+      if(healed) return _doCloudSave(map._cloudEdit, true);
       _cloudSaveFailed(target, false);
       $('#savePill').classList.remove('saving'); $('#saveText').textContent='Save failed';
       toast('This shared link is out of sync. Ask the map owner for a fresh edit link.');
@@ -22052,7 +21679,7 @@ function flushCloudSave(announce){
   if(!pending) return;
   const target=map, ce=target && target._cloudEdit; if(!ce) return;
   const url=sharedApiUrl(ce.id); if(!url) return;
-  const sent=_shareePayload(target);
+  const sent=_cloneObj(_shareePayload(target));   // a copy: the user may stay and go on editing
   const ops=cloudDiff(target._cloudBase||sent, sent);
   if(!ops.length){ _cloudSaveSettled(); return; }
   const failed=e=>{
@@ -22064,7 +21691,7 @@ function flushCloudSave(announce){
     _collabFetchNow(url, { method:'PATCH', headers:{'Content-Type':'application/json','X-Edit-Token':ce.token}, body:JSON.stringify({ops}) })
       .then(r=>{
         if(!r.ok) throw new Error('HTTP '+r.status);
-        target._cloudBase=_cloneObj(sent);
+        target._cloudBase=sent;
         if(_cloudUnsaved===target) _cloudSaveSettled();
       })
       .catch(failed);
@@ -22137,15 +21764,7 @@ function _setBannerHeightVar(b){
   requestAnimationFrame(()=>{ try{ const h=Math.ceil(b.getBoundingClientRect().height/_uiZ());
     if(h>0) document.documentElement.style.setProperty('--shared-banner-h', h+'px'); }catch(e){} });
 }
-window.addEventListener('resize', ()=>{ const b=document.getElementById('cloudEditBanner')||document.getElementById('sharedBanner'); if(b) _setBannerHeightVar(b); });
-function showCloudEditBanner(){
-  if($('#cloudEditBanner')) return;
-  const b=document.createElement('div'); b.id='cloudEditBanner'; b.className='shared-banner';
-  b.innerHTML='<span class="sb-eye">\u270F\uFE0F</span>'
-    +'<span class="sb-text">You\u2019re editing a <b>shared</b> map - changes save for everyone with the link</span>';
-  document.body.appendChild(b);
-  _setBannerHeightVar(b);
-}
+window.addEventListener('resize', ()=>{ const b=document.getElementById('sharedBanner'); if(b) _setBannerHeightVar(b); });
 // ---- Shared-map core (used by direct-link boot AND in-place open from the sidebar) ----
 async function _fetchSharedMap(id){
   const url=sharedApiUrl(id); if(!url) return null;
@@ -22191,7 +21810,6 @@ function _applySharedMap(id, token, data){
 function exitSharedMode(){
   flushCloudSave(true);
   stopCloudPoll();
-  const ce=document.getElementById('cloudEditBanner'); if(ce) ce.remove();
   const sb=document.getElementById('sharedBanner'); if(sb) sb.remove();
   document.body.classList.remove('cloud-edit','shared-view','no-banner');
   READONLY=false;

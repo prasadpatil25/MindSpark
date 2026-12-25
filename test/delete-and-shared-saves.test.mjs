@@ -251,7 +251,7 @@ describe('a shared map\'s edits are not lost', () => {
     };
     const names = Object.keys(deps);
     const api = new Function(...names, `
-      let map = null, saveTimer = null, _savesInFlight = 0, _cloudSaveTimer = 0, _cloudPollSig = '', _cloudPollRev = null;
+      let map = null, sel = null, saveTimer = null, _savesInFlight = 0, _cloudSaveTimer = 0, _cloudPollSig = '', _cloudPollRev = null;
       const _saveFailed = new Set(), _parkedSaves = new Set();
       const SAVE_RETRY_MS = ${SAVE_RETRY_MS};
       let _cloudUnsaved = null, _cloudFails = 0, _cloudRetryTimer = 0;   // as declared in app.js
@@ -314,6 +314,86 @@ describe('a shared map\'s edits are not lost', () => {
     await tick();
     assert.equal(h.toasts.length, 1); assert.match(h.toasts[0], /was not saved \(HTTP 503\)/);
     assert.equal(h.api.hasUnsavedWork(), false, 'the map is gone from this tab, so nothing is held for it');
+  });
+});
+
+// The save, the merge and the diff for real; only the wire and the canvas are stand-ins.
+describe('a shared map saved while the user carries on', () => {
+  const FNS = ['_doCloudSave', '_cloudSaveSettled', '_cloudSaveFailed', '_recoverCloudSave', 'adoptCloudMerged', 'cloudDiff', '_cloneObj', '_shareePayload'];
+  const payload = nodes => ({ title: 'S', rootId: 'a', nodes, links: [] });
+  function harness({ status = 200, owned = null } = {}) {
+    const toasts = [], sent = [], saves = [];
+    let answer; const gate = new Promise(r => { answer = r; });
+    const deps = {
+      toasts, sent, saves, gate, status, owned,
+      applyCollabOps: (m, ops) => { for (const o of ops) { if (o.t === 'node') m.nodes[o.id] = o.n; else if (o.t === 'del') delete m.nodes[o.id]; else m[o.k] = o.v; } return m; },
+    };
+    const api = new Function(...Object.keys(deps), `
+      let map = null, sel = null, server = null, _cloudUnsaved = null, _cloudFails = 0, _cloudRetryTimer = 0, _cloudPollSig = '', _cloudPollRev = null;
+      const SAVE_RETRY_MS = [4000], el = { classList: { add() {}, remove() {} }, textContent: '', value: '' };
+      const $ = () => el, toast = m => toasts.push(m), render = () => {}, sanitizeMapData = m => m, setTimeout = () => 1, clearTimeout = () => {};
+      const sharedApiUrl = id => id, _noteCloudRev = () => {}, nudgeCloudPoll = () => {}, scheduleCloudSave = () => saves.push(map);
+      const stopCloudPoll = () => {}, startCloudPoll = () => {}, rememberSharedMap = () => {}, _sharedStore = () => [], _saveSharedStore = () => {};
+      const location = { origin: '', pathname: '' }, window = { history: { replaceState() {} } }, navigator = { clipboard: { writeText: async () => {} } };
+      const Store = { get: async () => owned };
+      const _collabFetch = async (url, opts) => { sent.push({ url, opts }); await gate;
+        const code = opts.method === 'PUT' ? 200 : status;
+        return { ok: code < 300, status: code, json: async () => ({ map: server }), headers: { get: () => null } }; };
+      ${FNS.map(extractFunction).join('\n')}
+      return { _doCloudSave, cloudDiff, _shareePayload, get map() { return map; }, set map(v) { map = v; }, get sel() { return sel; }, set sel(v) { sel = v; }, set server(v) { server = v; } };`)(...Object.values(deps));
+    api.map = { id: 'shared-r', ...payload({ a: { id: 'a', text: 'edited' } }), _cloudEdit: { id: 'r', token: 't' }, _cloudBase: payload({ a: { id: 'a', text: 'old' } }) };
+    api.server = payload({ a: { id: 'a', text: 'edited' }, theirs: { id: 'theirs', parent: 'a', text: 'a peer\'s' } });
+    return { api, answer, toasts, sent, saves };
+  }
+  const mine = () => ({ id: 'mine', title: 'Mine', rootId: 'x', nodes: { x: { id: 'x', text: 'private' } }, links: [] });
+
+  test('opening another map before the answer leaves that map alone', async () => {
+    const h = harness(), shared = h.api.map;
+    const done = h.api._doCloudSave(shared._cloudEdit);
+    const own = h.api.map = mine();
+    h.answer(); await done;
+    assert.deepEqual(own, mine(), 'the merged map was not adopted into it');
+    assert.equal(shared._cloudBase.nodes.a.text, 'edited', 'the shared map knows its edit landed');
+    assert.deepEqual(h.toasts, []);
+  });
+
+  test('an edit made while the request is out survives the merge and is saved next', async () => {
+    const h = harness();
+    h.api.sel = 'a';
+    const done = h.api._doCloudSave(h.api.map._cloudEdit);
+    h.api.map.nodes.b = { id: 'b', parent: 'a', text: 'typed meanwhile' };
+    h.api.map.nodes.a.text = 'edited again';
+    h.api.sel = 'b';
+    h.answer(); await done;
+    const m = h.api.map;
+    assert.deepEqual([m.nodes.a.text, m.nodes.b.text, m.nodes.theirs.text], ['edited again', 'typed meanwhile', 'a peer\'s']);
+    assert.deepEqual(h.api.cloudDiff(m._cloudBase, h.api._shareePayload(m)).map(o => o.id).sort(), ['a', 'b'], 'still owed to the room');
+    assert.equal(h.saves.length, 1);
+    assert.equal(h.api.sel, 'b');
+  });
+
+  test('a save with nothing new keeps the selection, unless a peer deleted that node', async () => {
+    const h = harness();
+    h.api.sel = 'a';
+    h.answer(); await h.api._doCloudSave(h.api.map._cloudEdit);
+    assert.equal(h.api.sel, 'a');
+    assert.equal(h.saves.length, 0);
+    h.api.map.nodes.a.text = 'x'; h.api.sel = 'theirs';
+    h.api.server = payload({ a: { id: 'a', text: 'x' } });
+    await h.api._doCloudSave(h.api.map._cloudEdit);
+    assert.equal(h.api.sel, null);
+  });
+
+  test('a save refused after leaving the map is said, and nothing is bound to the new map', async () => {
+    for (const status of [503, 403]) {
+      const h = harness({ status, owned: { _editToken: 'own' } });
+      const done = h.api._doCloudSave(h.api.map._cloudEdit);
+      const own = h.api.map = mine();
+      h.answer(); await done;
+      assert.deepEqual(own, mine(), 'HTTP ' + status);
+      assert.equal(h.toasts.length, 1); assert.match(h.toasts[0], /was not saved/);
+      assert.equal(h.sent.length, 1);
+    }
   });
 });
 
