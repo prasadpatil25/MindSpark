@@ -89,7 +89,7 @@ describe('row menus close on a second click of their trigger', () => {
   test('every row menu arms through armRowPop, none inline its own outside handler', () => {
     const inline = APP.match(/_rowPopOut=\(/g) || [];
     assert.equal(inline.length, 1, 'only armRowPop builds the outside-click handler');
-    for (const fn of ['openRowMenu', 'openSharedByMeRowMenu', 'openSharedRowMenu']) {
+    for (const fn of ['openRowMenu', 'openSharedRowMenu']) {
       const at = APP.indexOf(`function ${fn}(`);
       assert.notEqual(at, -1, `${fn} exists`);
       const body = APP.slice(at, APP.indexOf('\nfunction ', at + 1));

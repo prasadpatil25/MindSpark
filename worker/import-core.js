@@ -43,6 +43,7 @@ export async function handleImport(request, env){
   // itself, so no node positions are needed.
   const payload = { v: 1, title: map.title, color: map.color, style: map.style,
                     layout: map.layout, rootId: map.rootId, nodes: map.nodes, links: map.links, vars: {} };
+  if (map.layoutConfig) payload.layoutConfig = map.layoutConfig;   // omitted when unset, as in the app
   const token = 'g' + await gzipB64url(JSON.stringify(payload));
   const allowed = (env.ALLOWED_ORIGIN || '').replace(/\/+$/, '');
   return J(201, { id: map.id, url: `${allowed}/#view=${token}` });

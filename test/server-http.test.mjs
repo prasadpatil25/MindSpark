@@ -11,9 +11,20 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
+import net from 'node:net';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 let proc, base, dir, port, stdout = '';
+
+// A port nothing holds. A random one was sometimes taken; that server exited at once.
+const freePort = () => new Promise((resolve, reject) => {
+  const s = net.createServer().on('error', reject);
+  s.listen(0, '127.0.0.1', () => { const { port: p } = s.address(); s.close(() => resolve(p)); });
+});
+// Ends a server. One that has exited already will not say so again, and waiting
+// for that hung the whole run.
+const stop = p => (p.exitCode !== null || p.signalCode !== null) ? Promise.resolve()
+  : new Promise(r => { p.once('exit', r); p.kill(); });
 
 async function waitFor(url, ms = 15000) {
   const t0 = Date.now();
@@ -26,7 +37,7 @@ async function waitFor(url, ms = 15000) {
 
 before(async () => {
   dir = mkdtempSync(join(tmpdir(), 'mindspark-test-'));
-  port = 30000 + Math.floor(Math.random() * 20000);
+  port = await freePort();
   base = `http://127.0.0.1:${port}`;
   // A one-second version window, so the history tests can let it pass.
   const env = { ...process.env, PORT: String(port), DB_PATH: join(dir, 'test.db'), MAX_BODY_MB: '1', VERSION_WINDOW_SECONDS: '1' };
@@ -39,7 +50,7 @@ before(async () => {
 });
 
 after(async () => {
-  if (proc) { proc.kill(); await new Promise(r => proc.once('exit', r)); }
+  if (proc) { await stop(proc); }
   try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
 });
 
@@ -54,6 +65,16 @@ describe('self-hosted server', () => {
       assert.equal(r.status, 200, p);
     }
     assert.equal((await fetch(base + '/healthz')).status, 200);
+  });
+
+  // fetch() cannot send this target, so it goes out as raw bytes.
+  test('a request target that is not a URL is a 400, not the end of the server', async () => {
+    const reply = await new Promise((resolve, reject) => {
+      const s = net.connect(port, '127.0.0.1', () => s.write('GET // HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'));
+      let out = ''; s.on('data', c => { out += c; }); s.on('close', () => resolve(out)); s.on('error', reject);
+    });
+    assert.match(reply, /^HTTP\/1\.1 400 /);
+    assert.equal((await fetch(base + '/healthz')).status, 200, 'still up');
   });
 
   // Static assets used to go out as `no-store`, which forbade the browser from
@@ -136,7 +157,7 @@ describe('EXTRA_CONNECT_SRC', () => {
   let p2, base2, dir2;
   before(async () => {
     dir2 = mkdtempSync(join(tmpdir(), 'mindspark-csp-'));
-    const port = 30000 + Math.floor(Math.random() * 20000);
+    const port = await freePort();
     base2 = `http://127.0.0.1:${port}`;
     p2 = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(ROOT, 'server.js')], {
       env: { ...process.env, PORT: String(port), DB_PATH: join(dir2, 'test.db'), EXTRA_CONNECT_SRC: 'http://localhost:11434 https://api.mistral.ai junk-not-an-origin' },
@@ -145,7 +166,7 @@ describe('EXTRA_CONNECT_SRC', () => {
     await waitFor(base2 + '/healthz');
   });
   after(async () => {
-    if (p2) { p2.kill(); await new Promise(r => p2.once('exit', r)); }
+    if (p2) { await stop(p2); }
     try { rmSync(dir2, { recursive: true, force: true }); } catch { /* best effort */ }
   });
 
@@ -379,7 +400,7 @@ describe('ACCESS_TOKEN', () => {
   });
   before(async () => {
     dir3 = mkdtempSync(join(tmpdir(), 'mindspark-token-'));
-    port3 = 30000 + Math.floor(Math.random() * 20000);
+    port3 = await freePort();
     base3 = `http://127.0.0.1:${port3}`;
     p3 = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(ROOT, 'server.js')], {
       env: { ...process.env, PORT: String(port3), DB_PATH: join(dir3, 'test.db'), ACCESS_TOKEN: 's3cret', ALLOWED_HOSTS: 'maps.example.com' },
@@ -388,7 +409,7 @@ describe('ACCESS_TOKEN', () => {
     await waitFor(base3 + '/healthz');
   });
   after(async () => {
-    if (p3) { p3.kill(); await new Promise(r => p3.once('exit', r)); }
+    if (p3) { await stop(p3); }
     try { rmSync(dir3, { recursive: true, force: true }); } catch { /* best effort */ }
   });
 
@@ -483,7 +504,7 @@ describe('self-hosted server - save conflicts', () => {
     db.exec(`CREATE TABLE maps (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT 'Untitled map', color TEXT, data TEXT NOT NULL, updated INTEGER NOT NULL);`);
     db.prepare('INSERT INTO maps (id,title,color,data,updated) VALUES (?,?,?,?,?)').run('legacy', 'L', null, JSON.stringify({ id: 'legacy', title: 'L', nodes: {} }), 1);
     db.close();
-    const p = 30000 + Math.floor(Math.random() * 20000);
+    const p = await freePort();
     const env = { ...process.env, PORT: String(p), DB_PATH: old };
     for (const k of ['HOST', 'ACCESS_TOKEN', 'ALLOWED_HOSTS', 'IMPORT_TOKEN']) delete env[k];
     const srv = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(ROOT, 'server.js')], { env, stdio: 'ignore' });
@@ -497,7 +518,7 @@ describe('self-hosted server - save conflicts', () => {
       const row = (await (await fetch(`http://127.0.0.1:${p}/api/maps`)).json()).find(m => m.id === 'legacy');
       assert.equal('folderId' in row, true);
       assert.equal(row.pinned, 0);
-    } finally { srv.kill(); await new Promise(r => srv.once('exit', r)); }
+    } finally { await stop(srv); }
   });
 });
 
@@ -678,7 +699,7 @@ describe('self-hosted server - storage', () => {
   test('a save and a delete each run as one transaction', () => {
     const src = readFileSync(join(ROOT, 'server.js'), 'utf8');
     assert.match(src, /const upsert = \(m\) => inTransaction\(/);
-    assert.match(src, /inTransaction\(\(\) => \{ const gone = [^\n]*Q\.del\.run\(id\); Q\.vDelAll\.run\(id\); pruneBlobs\(gone, ''\); \}\);/);
+    assert.match(src, /req\.method === 'DELETE'\) \{ inTransaction\(\(\) => dropMaps\(\[id\]\)\);/);
     assert.match(src, /db\.exec\('BEGIN IMMEDIATE'\)/);
   });
   test('an image in history is stored once, read back whole, and dropped with its last version', async () => {
@@ -704,6 +725,22 @@ describe('self-hosted server - storage', () => {
     assert.equal(blobs(), before + 1);
     await json('DELETE', '/api/maps/blob2');
     assert.equal(blobs(), before, 'nothing is left behind');
+  });
+  test('deleting a folder with its maps drops their images too, but not one another map uses', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const blobs = () => {
+      const db = new DatabaseSync(join(dir, 'test.db'), { readOnly: true });
+      try { return db.prepare('SELECT COUNT(*) AS n FROM version_blobs').get().n; } finally { db.close(); }
+    };
+    const save = (id, c, folderId) => json('PUT', '/api/maps/' + id, { id, title: id, folderId, nodes: { a: { id: 'a', text: 'x', image: 'data:image/png;base64,' + c.repeat(8000) } } });
+    const start = blobs();
+    await json('POST', '/api/folders', { id: 'imgf', name: 'Images' });
+    await save('imgf1', 'E', 'imgf'); await save('imgf2', 'F', 'imgf'); await save('imgkeep', 'F');
+    assert.equal(blobs(), start + 2);
+    assert.equal((await fetch(base + '/api/folders/imgf?deleteMaps=1', { method: 'DELETE' })).status, 200);
+    assert.equal(blobs(), start + 1, 'only the image the surviving map holds is left');
+    await fetch(base + '/api/maps/imgkeep', { method: 'DELETE' });
+    assert.equal(blobs(), start);
   });
   test('a save still writes the map and its first version together', async () => {
     const { DatabaseSync } = await import('node:sqlite');

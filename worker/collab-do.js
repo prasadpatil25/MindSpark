@@ -43,7 +43,9 @@ export class CollabRoom extends DurableObject {
   // Durable shared-map HTTP API with identity-based ACLs. All policy + routing lives
   // in the (Cloudflare-free, unit-tested) collab-http module; here we just add CORS.
   async _http(request){
-    const origin = (this.env && this.env.ALLOWED_ORIGIN) || '*';
+    // An Origin never ends in "/", so a trailing slash in the setting would refuse
+    // every browser. Trimmed the way oauth-worker.js trims it.
+    const origin = ((this.env && this.env.ALLOWED_ORIGIN) || '*').replace(/\/+$/, '') || '*';
     const cors = { 'Access-Control-Allow-Origin': origin,
                    'Access-Control-Allow-Methods': 'GET, PUT, PATCH, POST, DELETE, OPTIONS',
                    'Access-Control-Allow-Headers': 'Content-Type, X-Edit-Token, Authorization',

@@ -41,7 +41,8 @@ function applyOps(snap, ops){
     else if(op && op.t === 'del' && op.id && isSafeKey(op.id)) delete snap.nodes[op.id];
     // `nodes` is only ever changed node by node: a meta op replacing it with a
     // string made every later node op throw, and the room answered 500 for good.
-    else if(op && op.t === 'meta' && op.k && isSafeKey(op.k) && op.k !== 'nodes') snap[op.k] = op.v;
+    // `__parts` marks a snapshot stored in parts (see commitSnapshot), never a map.
+    else if(op && op.t === 'meta' && op.k && isSafeKey(op.k) && op.k !== 'nodes' && op.k !== '__parts') snap[op.k] = op.v;
   }
   return snap;
 }
@@ -124,12 +125,12 @@ export async function handleCollabHttp(storage, env, request){
     const rev = (await storage.get('snapRev')) | 0;
     const since = url.searchParams.get('since');
     if(since !== null && since !== '' && Number(since) === rev) return { status: 204, body: null, headers: revHeader(rev) };
-    const snap = await storage.get('snapshot');
+    const snap = await readMap(storage);
     return snap ? { status: 200, body: snap, headers: revHeader(rev) } : { status: 404, body: { error: 'not found' } };
   }
   if(method === 'PUT'){
     let m; try{ m = await request.json(); }catch(e){ return { status: 400, body: { error: 'bad json' } }; }
-    if(!m || typeof m !== 'object') return { status: 400, body: { error: 'map object required' } };
+    if(!isWholeMap(m)) return { status: 400, body: { error: 'map object required' } };
     const { d, ident, acl, editToken } = await authz(storage, env, request, 'write', true);   // PUT may claim ownership
     if(!d.ok) return { status: d.status, body: { error: d.status === 401 ? 'sign in required' : 'no edit access' } };
     // A room can ask, when it is first written, to have no live-session socket: an
@@ -138,8 +139,7 @@ export async function handleCollabHttp(storage, env, request){
     if(!acl && !editToken && request.headers.get('X-Room-Socket') === 'off') await storage.put('noSocket', true);
     const aclAfter = await applyClaims(storage, d, ident, acl, editToken, request);
     await recordVisitor(storage, ident, aclAfter || acl);
-    await storage.put('snapshot', m);
-    const rev = await bumpRev(storage);
+    const rev = await commitSnapshot(storage, m);
     return { status: 200, body: { ok: true }, headers: revHeader(rev) };
   }
   if(method === 'PATCH'){
@@ -156,10 +156,8 @@ export async function handleCollabHttp(storage, env, request){
       return { status: 409, body: { error: 'conflict', rev: curRev }, headers: revHeader(curRev) };
     }
     const ops = Array.isArray(body && body.ops) ? body.ops : [];
-    let snap = await storage.get('snapshot') || { nodes: {} };
-    snap = applyOps(snap, ops);
-    await storage.put('snapshot', snap);
-    const rev = await bumpRev(storage);
+    const snap = applyOps(await readMap(storage) || { nodes: {} }, ops);
+    const rev = await commitSnapshot(storage, snap);
     return { status: 200, body: { ok: true, map: snap }, headers: revHeader(rev) };
   }
   return { status: 405, body: { error: 'method not allowed' } };
@@ -220,16 +218,20 @@ async function deleteParts(storage, id, n){
   for (let i = 0; i < Math.min(n, MAX_SNAPSHOT_PARTS); i++) await storage.delete(partKey(id, i));
 }
 // The one place the stored snapshot changes: the old one's parts go with it.
+// Returns the new revision.
 async function commitSnapshot(storage, value){
   const old = await storage.get('snapshot');
   await storage.put('snapshot', value);
-  await bumpRev(storage);
+  const rev = await bumpRev(storage);
   if (old && old.__parts && !(value.__parts && value.id === old.id)) await deleteParts(storage, old.id, old.__parts);
+  return rev;
 }
-// A whole snapshot in one message. A value shaped like the parts record would
-// point joiners at parts the sender never uploaded, so it is refused.
+// A map sent whole. A value shaped like the parts record would point readers at
+// parts the sender never uploaded, so it is refused.
+const isWholeMap = v => !!v && typeof v === 'object' && !Array.isArray(v) && !('__parts' in v);
+// A whole snapshot in one message.
 export async function storeSnapshot(storage, value){
-  if (!value || typeof value !== 'object' || Array.isArray(value) || '__parts' in value) return false;
+  if (!isWholeMap(value)) return false;
   await commitSnapshot(storage, value);
   return true;
 }
@@ -270,4 +272,24 @@ export async function readSnapshot(storage){
 export async function readSnapshotPart(storage, id, i, n){
   const d = await storage.get(partKey(id, i));
   return typeof d === 'string' ? { t: 'part', k: 'snapshot', id: 'room', i, n, d } : null;
+}
+// The stored map as one object, for the HTTP API. A live session and a published
+// link share the room, so what a #shared= viewer asks for may have been stored in
+// parts; the bare parts record used to be sent as if it were the map, and every
+// viewer's map went blank. Throws when the parts cannot be read back (the caller
+// answers 500): "no map" would let the next PATCH write an empty one over it.
+const MAX_HTTP_MAP_CHARS = 24 * 1024 * 1024;   // joined here in memory, and an object has 128 MB
+async function readMap(storage){
+  const s = await readSnapshot(storage);
+  if (!s.n) return s.snapshot;
+  let text = '';
+  for (let i = 0; i < s.n; i++){
+    const part = await readSnapshotPart(storage, s.id, i, s.n);
+    if (!part) throw new Error('snapshot part missing');
+    text += part.d;
+    if (text.length > MAX_HTTP_MAP_CHARS) throw new Error('snapshot too large');
+  }
+  const map = (JSON.parse(text) || {}).map;    // the parts spell the client's {t:'snapshot', map} message
+  if (!isWholeMap(map)) throw new Error('snapshot unreadable');
+  return map;
 }

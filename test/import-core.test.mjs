@@ -3,7 +3,8 @@
 // down its validation rules and confirm hostile input can't corrupt the runtime.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildMapFromSpec } from '../worker/import-core.js';
+import { gunzipSync } from 'node:zlib';
+import { buildMapFromSpec, handleImport } from '../worker/import-core.js';
 
 const spec = (over = {}) => ({
   title: 'Test map',
@@ -189,5 +190,17 @@ describe('buildMapFromSpec - hostile input', () => {
   test('text is coerced to a string rather than kept as an object', () => {
     const m = buildMapFromSpec({ nodes: [{ id: 'r', text: 'plain', parent: null }] });
     assert.equal(typeof m.nodes.r.text, 'string');
+  });
+});
+
+describe('the share link /api/import answers with', () => {
+  const link = async body => {
+    const r = await handleImport(new Request('https://w.test/api/import', { method: 'POST', body: JSON.stringify(body) }), { ALLOWED_ORIGIN: 'https://app.test/' });
+    const { url } = await r.json();
+    return JSON.parse(gunzipSync(Buffer.from(url.split('#view=g')[1], 'base64url')).toString());
+  };
+  test('carries the layout knobs the spec asked for, and no key when it asked for none', async () => {
+    assert.deepEqual((await link(spec({ layoutConfig: { timeline: { gap: 40 } } }))).layoutConfig, { timeline: { gap: 40 } });
+    assert.equal('layoutConfig' in await link(spec()), false);
   });
 });

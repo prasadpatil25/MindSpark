@@ -51,11 +51,46 @@ describe('version history', () => {
     assert.equal(timers.length, 0, 'nothing is scheduled for the preview');
   });
 
-  test('restore keeps the pin and the share binding of the current map', () => {
-    const body = fn('restoreVersion');
-    assert.match(body, /\['pinned','_shareRoom','_editToken'\]/);
-    assert.match(body, /endHistoryPreview\(false\)/);
-    assert.doesNotMatch(body, /await Store\.save\(map\)/, 'saves go through the one runner');
+  // restoreVersion() for real, over stand-ins for the canvas.
+  function restoring({ map, tabs = [], onFetch }) {
+    const toasts = [];
+    const api = new Function('toasts', 'start', 'tabs', 'onFetch', `
+      let map = start, READONLY = false, _historyPreview = null, history = [], hpos = -1, _tabs = tabs;
+      const document = { querySelectorAll: () => [] };
+      const $ = () => ({ value: '' }), toast = m => toasts.push(m);
+      const render = () => {}, fit = () => {}, refreshList = () => {}, renderTabs = () => {}, pushHistory = () => {}, flushPendingSave = () => {};
+      const sanitizeMapData = m => m;
+      const Store = { version: async () => { if (onFetch) map = onFetch; return { id: 'm', title: 'Old', rootId: 'a', nodes: { a: { id: 'a', text: 'old' } } }; } };
+      ${['historyMapIsOpen', 'endHistoryPreview', 'normalizeLoadedMap', 'restoreVersion'].map(fn).join('\n')}
+      return { restoreVersion, get map() { return map; } };`)(toasts, map, tabs, onFetch);
+    return { api, toasts };
+  }
+  const open = () => ({ id: 'm', title: 'New', rootId: 'a', nodes: { a: { id: 'a', text: 'new' } }, pinned: true, folderId: 'f1', _shareRoom: 'r', _editToken: 't' });
+
+  test('restore keeps the pin, the folder and the share binding of the current map', async () => {
+    const { api } = restoring({ map: open() });
+    await api.restoreVersion('m', 1);
+    assert.equal(api.map.nodes.a.text, 'old');
+    assert.deepEqual([api.map.pinned, api.map.folderId, api.map._shareRoom, api.map._editToken], [true, 'f1', 'r', 't']);
+    assert.doesNotMatch(fn('restoreVersion'), /await Store\.save\(map\)/, 'saves go through the one runner');
+  });
+
+  test('a restore reaches the copy in the map\'s tab, or switching tabs would bring the old content back', async () => {
+    const map = open(), other = { key: 'x', title: 'X', map: { id: 'x' } };
+    const tabs = [{ key: 'm', title: 'New', map }, other];
+    const { api } = restoring({ map, tabs });
+    await api.restoreVersion('m', 1);
+    assert.equal(tabs[0].map, api.map);
+    assert.equal(tabs[0].title, 'Old');
+    assert.equal(other.map.id, 'x');
+  });
+
+  test('a restore whose map was left while the version loaded changes nothing', async () => {
+    const next = { id: 'other', title: 'Other', nodes: {} };
+    const { api, toasts } = restoring({ map: open(), onFetch: next });
+    await api.restoreVersion('m', 1);
+    assert.equal(api.map, next);
+    assert.match(toasts[0], /nothing was restored/);
   });
 
   test('every map switch ends a preview', () => {
