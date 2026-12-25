@@ -1110,7 +1110,7 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
   .tb#mdToggle.on{background:var(--accent);color:var(--accent-fg, #fff)}
 
   /* ===== Sidebar ===== */
-  .side{width:268px;min-height:0;position:relative;background:var(--chrome);border-right:1px solid var(--chrome-edge);display:flex;flex-direction:column;transition:width .22s cubic-bezier(.4,0,.2,1),background-color .3s ease,border-color .3s ease}
+  .side{width:268px;min-height:0;position:relative;background:var(--chrome);border-right:1px solid var(--chrome-edge);display:flex;flex-direction:column;transition:width .22s cubic-bezier(.4,0,.2,1)}
   /* width is !important on every collapsed rule: the expand path writes an
      inline width, and whichever code collapses the sidebar next must win over
      it or the column stays open and blank. */
@@ -1273,7 +1273,7 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
   .tb-more{display:none}
   .topbar.tb-compact .tb-sec{display:none}
   .topbar.tb-compact .tb-more{display:grid}
-  .search-wrap{display:flex;align-items:center;background:none;border:none;border-radius:0;box-shadow:none;overflow:hidden;width:0;transition:width .22s,background-color .3s ease,border-color .3s ease,color .3s ease}
+  .search-wrap{display:flex;align-items:center;background:none;border:none;border-radius:0;box-shadow:none;overflow:hidden;width:0;transition:width .22s}
   .search-wrap.open{width:230px;background:var(--paper-2);border-radius:9px}
   .search-wrap.open.replace-mode{width:420px}
   .search-wrap input{border:none;background:none;outline:none;font-family:inherit;font-size:12px;color:var(--ink);padding:9px 12px;width:100%;min-width:0}
@@ -1350,8 +1350,10 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
   .hint .close{float:right;margin-left:8px;cursor:pointer;color:var(--ink-soft);border:none;background:none;font-size:14px}
 
   /* ===== Nodes ===== */
-  .node{position:absolute;background:var(--card-bg);border:1.5px solid var(--line);border-radius:var(--node-radius, 12px);padding:var(--node-pad-y, 9px) var(--node-pad-x, 15px);font-size:calc(15px * var(--look-node-size, 1));font-weight:500;line-height:1.35;box-shadow:var(--shadow);width:max-content;max-width:240px;min-width:34px;user-select:none;transition:background-color .3s ease,color .3s ease,box-shadow .15s,border-color .15s,transform .06s;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;display:flex;align-items:center;justify-content:center;text-align:center;box-sizing:border-box}
-  .node:hover{box-shadow:var(--shadow-lg)}
+  .node{position:absolute;background:var(--card-bg);border:1.5px solid var(--line);border-radius:var(--node-radius, 12px);padding:var(--node-pad-y, 9px) var(--node-pad-x, 15px);font-size:calc(15px * var(--look-node-size, 1));font-weight:500;line-height:1.35;box-shadow:var(--shadow);width:max-content;max-width:240px;min-width:34px;user-select:none;transition:transform .06s;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;display:flex;align-items:center;justify-content:center;text-align:center;box-sizing:border-box}
+  /* The shadow eases in on hover only. As a transition on .node itself it also ran
+     on every topic whenever the theme changed: see "Theme switching" below. */
+  .node:hover{box-shadow:var(--shadow-lg);transition:box-shadow .15s,transform .06s}
   .node.root{font-family:var(--serif);font-weight:600;font-size:calc(19px * var(--look-node-size, 1));padding:var(--node-pad-y, 12px) var(--node-pad-x, 22px);border-width:0}
 
   /* Tree table cells are sized by the layout engine, not by their text. The
@@ -1370,7 +1372,7 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
   /* Zebra striping - XMind-style alternating tint by tree depth. Only affects
      uncoloured nodes: the root and user-picked card colours carry inline
      background styles that win over these classes. Subtle color-mix so the
-     stripes follow every theme, and they ride the theme-switch transition. */
+     stripes follow every theme. */
   :root{
     --zebra-1:color-mix(in srgb, var(--card-bg) 93%, var(--accent));
     --zebra-2:color-mix(in srgb, var(--card-bg) 93%, var(--teal));
@@ -2154,16 +2156,12 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
      max(64px, 15%) of the stage and sags at most 26px more, so a paper lid
      to 15% + 70px hides whichever 120px band would land immediately above
      the curve at any stage height, while every band below the wire stays.
-     Both layers carry the paper opaquely, and that is load-bearing. A
-     background-image cannot interpolate, so it takes a new theme in one step
-     while background-color fades over 0.3s (see the transition block at the
-     end of this file). While the lid was the only opaque layer, the top
-     15% + 70px was already the new paper and everything below it was still
-     crossing to it - a hard seam straight across the map, just under the
-     wire, on every theme switch and on the boot repaint that applies the
-     saved theme. Painting the band tile on paper too leaves nothing for the
-     fade to show through, so the stage changes colour in one piece, the same
-     way the ruled-paper looks above already do. */
+     Both layers carry the paper opaquely. A background-image cannot
+     interpolate, so if the stage colour ever fades, a lid that is opaque alone
+     takes the new theme at once and leaves a hard seam across the map, just
+     under the wire. It did, back when the stage faded. Painting the band tile
+     on paper too means the stage changes colour in one piece either way, as
+     the ruled-paper looks above already do. */
   :root[data-look="mountain"] .stage{
     background-image:
       linear-gradient(180deg, var(--paper) 0 calc(15% + 70px), transparent calc(15% + 70px)),
@@ -3670,7 +3668,7 @@ body.ui-classic.tabs-on.md-ready .stage{grid-column:3;grid-row:2}
   .empty h2{font-family:var(--serif);font-size:26px;color:var(--ink);margin:0 0 8px}
   .empty p{margin:0 0 20px;line-height:1.6}
 
-  .toast{position:absolute;bottom:64px;left:50%;transform:translateX(-50%) translateY(20px);background:var(--toolbar-bg);color:var(--toolbar-text);padding:11px 20px;border-radius:11px;font-size:13.5px;font-weight:500;box-shadow:var(--shadow-lg);opacity:0;pointer-events:none;transition:opacity .25s,transform .25s,background-color .3s ease,border-color .3s ease,color .3s ease;z-index:50}
+  .toast{position:absolute;bottom:64px;left:50%;transform:translateX(-50%) translateY(20px);background:var(--toolbar-bg);color:var(--toolbar-text);padding:11px 20px;border-radius:11px;font-size:13.5px;font-weight:500;box-shadow:var(--shadow-lg);opacity:0;pointer-events:none;transition:opacity .25s,transform .25s;z-index:50}
   .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
   /* ===== Login overlay (cloud / static-deploy mode only) ===== */
   .login-overlay{
@@ -5578,31 +5576,22 @@ body.ui-studio.shared-view .breadcrumb.shown{transform:translateX(-50%) translat
   body.ui-studio.outline-open #outlinePane{transform:translateY(0)}
 }
 
-/* ===== Smooth theme switching =====
-   When a Colour Theme (or a theme-config JSON) changes the custom
-   properties, these surfaces interpolate their colors over 0.3s - the same
-   easing as the theme cards - instead of snapping. Canvas textures
-   (background-image) are not interpolatable, so they still swap instantly
-   while the paper color underneath fades; node and edge strokes fade with
-   the theme too. Interactive hover controls use the shorter 0.2s so hover
-   feedback stays snappy. */
-body, .app, .topbar, .statusbar, .stage, .nodebar, .brand, .save-pill,
-.vf-card, .row-pop, .picker, .donate-card, .export-pop,
-.search-wrap, .minimap, .toast, .theme-panel, .notes-popup{
-  transition: background-color 0.3s ease, border-color 0.3s ease, color 0.3s ease;
-}
-#edges path{
-  transition: stroke 0.3s ease;
-}
+/* ===== Theme switching =====
+   A new theme shows at once. The page, the bars, the topics and the lines used to
+   fade to it over 0.3s, and that was the slowest animation in the app: text colour
+   is inherited, so a fade on body works out every topic's colour again on every
+   frame, on top of each topic's own fade. With 400 topics that was 5 frames in half
+   a second. Do not put a colour or shadow transition on .node or on anything that
+   holds them (test/stage-theme-fade.test.mjs). One cross-fade of the whole page
+   (document.startViewTransition) was tried: it stutters on a slow CPU, and clicks
+   go nowhere while it runs.
+   Controls keep a short fade for hover feedback. */
 .tb, .map-item, .scale-opt, .side-tab, .tpl-side-item, .title-edit,
 .overview, .zoom-val, .zoom-row button,
 input, textarea, select{
   transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
 }
 @media (prefers-reduced-motion: reduce){
-  body, .app, .topbar, .statusbar, .stage, .nodebar, .brand, .save-pill,
-  .vf-card, .row-pop, .picker, .donate-card, .export-pop,
-  .minimap, .theme-panel, .notes-popup, #edges path,
   .tb, .map-item, .scale-opt, .side-tab, .tpl-side-item, .title-edit,
   .overview, .zoom-val, .zoom-row button,
   input, textarea, select{
